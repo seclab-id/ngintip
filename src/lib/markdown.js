@@ -21,8 +21,13 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
 export const MD_LIMIT = 200_000;
 
 /** Schemes allowed in a link. Everything else (`javascript:`, `data:`, `file:`, a bare
- *  `//host`) renders as plain text, so a note can never carry a clickable exploit. */
-const SAFE_URL = /^(?:https?:\/\/|mailto:)[^\s]+$/i;
+ *  `//host`) renders as plain text, so a note can never carry a clickable exploit.
+ *
+ *  This list is deliberately the same one `open_url` accepts on the Rust side. They
+ *  used to differ by `mailto:`, which meant a note could show a link that did nothing
+ *  at all when clicked, and it is the kind of gap where the next scheme added to one
+ *  side quietly becomes reachable on the other. Linkify only what we will open. */
+const SAFE_URL = /^https?:\/\/[^\s]+$/i;
 
 /** The checked URL, or null when it is not one we are willing to make clickable. */
 export function safeHref(raw) {
@@ -93,7 +98,7 @@ function inline(raw) {
   });
 
   // Autolinks: <https://...> and a bare URL.
-  s = s.replace(/<((?:https?:\/\/|mailto:)[^\s>]+)>/gi, (m, url) => {
+  s = s.replace(/<(https?:\/\/[^\s>]+)>/gi, (m, url) => {
     const href = safeHref(url);
     return park(href ? `<a href="${esc(href)}" rel="noreferrer noopener">${esc(url)}</a>` : esc(m));
   });

@@ -2254,32 +2254,99 @@ pub fn export_ca(state: State<AppState>, path: String) -> CmdResult<()> {
     std::fs::write(&path, bytes).map_err(|e| format!("Failed to write {path}: {e}"))
 }
 
-/// Open an http(s) URL in the system default browser. Used to open the proxy's
-/// CA download page so the CA can be installed straight into the browser.
+/// Open an http(s) URL in the system default browser. Used for the proxy's CA
+/// download page, the update link, and any link a reader clicks in an Organizer note.
+///
+/// GHSA-8gjv-9rx3-7232: on Windows this ran `cmd /C start "" <url>`. cmd.exe parses
+/// its own command line, so an `&` in the URL ended the `start` command and began a
+/// second one. A note containing `https://a&calc.exe` opened the browser and ran the
+/// calculator when the reader clicked it, which on a shared project file is remote
+/// code execution against whoever opens it.
+///
+/// `&` is a legal URL character, it is what separates query parameters, so no amount
+/// of validating the URL would have fixed that. The shell is what had to go. Every
+/// platform now hands the URL to the system opener as one opaque argument with no
+/// interpreter in between, and `check_openable_url` is a second line rather than the
+/// fix.
 #[tauri::command]
 pub fn open_url(url: String) -> CmdResult<()> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    check_openable_url(&url)?;
+    hand_to_system_opener(&url)
+}
+
+/// What this is willing to hand to the system opener.
+///
+/// http(s) only, so a link can never reach `file:`, `smb:` or whichever scheme some
+/// installed application has registered for itself. No whitespace and no control
+/// characters either: neither is legal in a URL (RFC 3986), and both are exactly what
+/// a command line splitter keys on, so refusing them costs nothing real and keeps the
+/// surprise away from whatever this calls next.
+fn check_openable_url(url: &str) -> CmdResult<()> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err("Only http(s) URLs can be opened".into());
     }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("A URL cannot contain spaces or control characters".into());
+    }
+    // A scheme with nothing behind it is not a URL anyone meant to open.
+    let after_scheme = url.splitn(2, "//").nth(1).unwrap_or("");
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return Err("That URL has no host".into());
+    }
+    Ok(())
+}
+
+/// Hand a checked URL to whatever the system opens http(s) with.
+///
+/// ShellExecuteW is the call the shell itself uses to open a document: the URL goes to
+/// the registered handler as one argument and is never a command line that anything
+/// parses. That is the whole point of using it here rather than spawning a program.
+#[cfg(target_os = "windows")]
+fn hand_to_system_opener(url: &str) -> CmdResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // Wide and NUL terminated, which is what the W suffix means.
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let verb = wide("open");
+    let file = wide(url);
+    // SAFETY: both pointers are to NUL terminated buffers that outlive the call, and
+    // the three nulls are the documented "no parameters, no working directory, no
+    // parent window" case.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Documented contract: anything above 32 is success, anything else is the error.
+    if rc as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("Failed to open browser (ShellExecute returned {})", rc as isize))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hand_to_system_opener(url: &str) -> CmdResult<()> {
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(&url);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", &url]);
-        c
-    };
+    let opener = "open";
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(&url);
-        c
-    };
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Failed to open browser: {e}"))
+    let opener = "xdg-open";
+    // One argument, no shell: `open` and `xdg-open` both take the URL as argv[1].
+    std::process::Command::new(opener)
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open browser: {e}"))
 }
 
 // ---- browser engine ---------------------------------------------------------
@@ -3062,6 +3129,59 @@ async fn repeater_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GHSA-8gjv-9rx3-7232. The payload from the report still passes validation, and
+    /// that is deliberate: `&` separates query parameters, so a checker that rejected
+    /// it would break ordinary links while doing nothing for the actual problem. What
+    /// makes the payload harmless is that `open_url` no longer puts a command
+    /// interpreter between the string and the browser. If someone ever reaches for a
+    /// blocklist here, this test is the note explaining why it is the wrong lever.
+    #[test]
+    fn the_reported_payload_is_not_defused_by_validation() {
+        assert!(check_openable_url("https://a&calc.exe").is_ok());
+        assert!(check_openable_url("https://seclab.id/x?a=1&b=2&c=3").is_ok());
+    }
+
+    #[test]
+    fn only_http_and_https_can_be_opened() {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "mailto:someone@example.test",
+            "smb://host/share",
+            "ftp://host/f",
+            "//example.test/x",
+            "example.test",
+            "",
+        ] {
+            assert!(check_openable_url(url).is_err(), "accepted {url}");
+        }
+        assert!(check_openable_url("https://example.test/").is_ok());
+        assert!(check_openable_url("http://127.0.0.1:8080/ca").is_ok());
+        // A scheme is case insensitive, and a note is written by a human.
+        assert!(check_openable_url("HTTPS://Example.test/").is_ok());
+    }
+
+    /// Neither is legal in a URL, and both are what a splitter downstream keys on.
+    #[test]
+    fn whitespace_and_control_characters_are_refused() {
+        for url in [
+            "https://a calc.exe",
+            "https://a\ncalc.exe",
+            "https://a\tb",
+            "https://a\u{0}b",
+            "https://a\u{7f}b",
+        ] {
+            assert!(check_openable_url(url).is_err(), "accepted {url:?}");
+        }
+    }
+
+    #[test]
+    fn a_scheme_with_no_host_is_refused() {
+        for url in ["https://", "http://", "https:///path", "http:////"] {
+            assert!(check_openable_url(url).is_err(), "accepted {url}");
+        }
+    }
 
     /// A working file belonging to another RUNNING instance must survive both sweeps.
     /// Before this, a second instance deleted the first's live SQLite database on

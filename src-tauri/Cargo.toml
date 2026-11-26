@@ -14,6 +14,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSRunningApplication"] }
 
+# Windows only, and also only for one call: ShellExecuteW, to open a URL in the
+# default browser without a command interpreter anywhere in the path. See open_url
+# and GHSA-8gjv-9rx3-7232. Already in the tree via Tauri, so this downloads nothing.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

@@ -72,10 +72,13 @@ describe('markdown: nothing user-written becomes an element', () => {
     }
   });
 
-  it('accepts http, https and mailto', () => {
+  it('accepts http and https, and nothing else the opener would refuse', () => {
     expect(safeHref('https://seclab.id/x?a=1&b=2')).toBe('https://seclab.id/x?a=1&b=2');
     expect(safeHref('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080/');
-    expect(safeHref('mailto:someone@example.test')).toBe('mailto:someone@example.test');
+    // The Rust side opens http(s) only, so linking anything else shows a reader a link
+    // that does nothing when clicked. mailto: used to be exactly that.
+    expect(safeHref('mailto:someone@example.test')).toBe(null);
+    expect(md('<mailto:someone@example.test>')).not.toContain('<a ');
   });
 
   it('cannot be fooled by a forged placeholder sentinel', () => {
