@@ -420,6 +420,14 @@ pub async fn download(dir: &Path, progress: impl Fn(u64, Option<u64>)) -> Result
     Ok(bin.to_string_lossy().into_owned())
 }
 
+/// Quote a path for a PowerShell single-quoted string. PowerShell escapes a literal
+/// quote by doubling it and expands nothing inside single quotes, so that is the whole
+/// rule. Without it a Windows user named `O'Brien` ends the string early and
+/// `Expand-Archive` fails to parse, which broke the built-in browser download for them.
+fn ps_single_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "''"))
+}
+
 /// Extract `zip` into `dest` using the platform's own tool, which preserves app
 /// bundles, symlinks and executable bits (the pure-Rust zip readers do not).
 fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
@@ -428,7 +436,11 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
     } else if cfg!(target_os = "windows") {
         std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command"])
-            .arg(format!("Expand-Archive -Force -LiteralPath '{}' -DestinationPath '{}'", zip.display(), dest.display()))
+            .arg(format!(
+                "Expand-Archive -Force -LiteralPath {} -DestinationPath {}",
+                ps_single_quote(zip),
+                ps_single_quote(dest)
+            ))
             .status()
     } else {
         std::process::Command::new("unzip").arg("-o").arg(zip).arg("-d").arg(dest).status()
@@ -443,6 +455,19 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quote_in_a_path_cannot_end_the_powershell_string() {
+        // `C:\Users\O'Brien\...` is an ordinary Windows home directory. The path is the
+        // app's own, so this was never reachable from outside; it just meant the browser
+        // download could not work for anyone with a quote in their user name.
+        assert_eq!(
+            ps_single_quote(Path::new(r"C:\Users\O'Brien\chrome.zip")),
+            r"'C:\Users\O''Brien\chrome.zip'"
+        );
+        // Everything else is only wrapped, never rewritten.
+        assert_eq!(ps_single_quote(Path::new(r"C:\Users\nikko\chrome.zip")), r"'C:\Users\nikko\chrome.zip'");
+    }
 
     #[test]
     fn cft_platform_is_known_here() {
