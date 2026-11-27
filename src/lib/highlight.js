@@ -1,7 +1,22 @@
 // Tiny HTTP message highlighter. It only wraps text in spans and never changes
 // the characters, so the editor overlay stays aligned with its textarea.
 
+// Escapes for a TEXT NODE, which is the only place this file ever puts message text.
+// It leaves `"` and `'` alone on purpose: the body tokenisers below run over its output
+// and match on real quotes, and a quote in a text node is only ever a quote.
+//
+// The corollary is load bearing: no attribute value in this file is built from message
+// text. Every attribute here is a literal or comes from a fixed list. GHSA-2jqg-rmx7-f4g4
+// is what happens when that slips. A method of `GET"<tab>onmouseover="alert(1)` closed
+// the class attribute and added an event handler, because a tab is whitespace to an HTML
+// parser but is not a space to `split(' ')`, and `esc` had no reason to touch the quote.
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// The method colours, exactly the set app.css styles (`.m-get` and friends). A method
+// off this list gets no colour class, which is also what it got before: `m-propfind`
+// never matched a rule. Picked from the list rather than built from the text, so a
+// hostile method has nothing to escape out of.
+const METHOD_COLOURS = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head']);
 
 function startLine(line) {
   const parts = line.split(' ');
@@ -17,8 +32,9 @@ function startLine(line) {
   if (parts.length >= 3) {
     const [method, ...rest] = parts;
     const version = rest.pop();
+    const colour = METHOD_COLOURS.has(method.toLowerCase()) ? ` m-${method.toLowerCase()}` : '';
     return (
-      `<span class="hl-method m-${esc(method.toLowerCase())}">${esc(method)}</span> ` +
+      `<span class="hl-method${colour}">${esc(method)}</span> ` +
       `<span class="hl-path">${esc(rest.join(' '))}</span> ` +
       `<span class="hl-dim">${esc(version)}</span>`
     );
