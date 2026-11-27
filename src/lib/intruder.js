@@ -314,3 +314,59 @@ export function generate(raw, type, payloadSets) {
 
   return { requests: out, count: out.length, total, truncated };
 }
+
+// ---- Throttle --------------------------------------------------------------
+
+/** Upper bound on the throttle, so a stray keystroke cannot park an attack for a day. */
+export const MAX_DELAY_MS = 60_000;
+
+/**
+ * A pace gate shared by every worker of one attack. Call it before each request; it
+ * returns how many milliseconds that request has to wait before it may be sent.
+ *
+ * The setting means "the minimum interval between two requests leaving Ngintip", which
+ * is what a server-side rate limit actually measures. Two details are what make it mean
+ * that rather than something close to it:
+ *
+ * - The schedule advances from when a request is DISPATCHED, not from when its reply
+ *   arrives. A pause after each response would make the real interval the delay plus the
+ *   round trip, so 250 ms against a 300 ms target would send one request every 550 ms:
+ *   slower than asked for, and still wrong as soon as two threads are in flight.
+ * - Because the gate is shared, the rate holds whatever Threads is set to. Threads then
+ *   does what it should: it decides how many replies may be outstanding, not how fast
+ *   requests go out.
+ *
+ * `delayMs` is read per call rather than captured, so raising the delay part way through
+ * an attack takes effect on the next request instead of needing a restart. `now` is
+ * injectable so the schedule can be tested without real timers.
+ */
+export function pacer(delayMs, now = () => performance.now()) {
+  let nextAt = 0;
+  return () => {
+    const delay = Math.min(Math.max(Number(delayMs()) || 0, 0), MAX_DELAY_MS);
+    if (!delay) return 0;
+    const t = now();
+    // Never earlier than the slot, never a burst to catch up on a slot already past.
+    const at = Math.max(t, nextAt);
+    nextAt = at + delay;
+    return at - t;
+  };
+}
+
+/**
+ * The throttle shown as a rate, for the label beside the box: 250 -> "4/s",
+ * 2000 -> "1 per 2s". Worth showing, because a rate limit is usually quoted as a rate
+ * ("20 requests per 5 seconds") while the box takes an interval, and this is where the
+ * operator checks they divided it the right way round.
+ */
+export function rateHint(delayMs) {
+  const delay = Math.min(Math.max(Number(delayMs) || 0, 0), MAX_DELAY_MS);
+  if (!delay) return '';
+  if (delay <= 1000) {
+    const per = 1000 / delay;
+    // A decimal only when it is not a whole number, so 250 reads "4/s", not "4.0/s".
+    return `${Number.isInteger(per) ? per : per.toFixed(1)}/s`;
+  }
+  const secs = delay / 1000;
+  return `1 per ${Number.isInteger(secs) ? secs : secs.toFixed(1)}s`;
+}

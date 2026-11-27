@@ -44,6 +44,9 @@ fn negotiate_protocol(params: &Value) -> &'static str {
 }
 const MAX_BATCH: usize = 500;
 const MAX_INTRUDER: usize = 5000;
+/// Ceiling on `intruder_run`'s `delayMs`, matching Intruder's own Delay box: beyond a
+/// minute between requests an attack is parked rather than throttled.
+const MAX_DELAY_MS: u64 = 60_000;
 const RESP_PREVIEW: usize = 8 * 1024;
 
 pub async fn serve(listener: TcpListener, ctx: Arc<Ctx>, docs_path: String) {
@@ -1436,14 +1439,30 @@ fn build_intruder(a: &Value, target: &str, raw: &str) -> Result<Vec<(Vec<String>
     Ok(reqs.into_iter().map(|(p, r)| (p, target.to_string(), r)).collect())
 }
 
+/// `delayMs` as a duration, bounded. Its own function so the ceiling can be tested
+/// without a test that actually waits a minute.
+fn intruder_delay(a: &Value) -> std::time::Duration {
+    std::time::Duration::from_millis(arg_u64(a, "delayMs", 0).min(MAX_DELAY_MS))
+}
+
 async fn intruder_run(ctx: &Arc<Ctx>, a: &Value) -> Result<String, String> {
     let (target, raw) = resolve_request(ctx, a)?;
     let reqs = build_intruder(a, &target, &raw)?;
     let concurrency = arg_u64(a, "concurrency", 10).clamp(1, 50) as usize;
+    // Smallest gap between two requests leaving, for a target that rate-limits. Spacing
+    // the spawns is enough to space the sends, because a task sends as soon as it holds a
+    // permit; and it is the dispatches that are paced, not the replies, so the rate asked
+    // for is the rate achieved rather than one request per delay plus a round trip. A
+    // slow target makes the real rate lower than this, never higher, which is the safe
+    // direction for a limit. Same meaning as Intruder's Delay box.
+    let delay = intruder_delay(a);
     let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
 
     let mut set = tokio::task::JoinSet::new();
     for (n, (payloads, target, raw)) in reqs.into_iter().enumerate() {
+        if n > 0 && !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let (ctx, sem) = (ctx.clone(), sem.clone());
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
@@ -2328,8 +2347,8 @@ fn tool_defs() -> Value {
         { "name": "repeater_groups", "description": "List Repeater tab groups and their tabs.", "inputSchema": obj(json!({}), json!([])) },
         { "name": "repeater_send_group", "description": "Send every tab in a Repeater group, in parallel (default) or sequential. Each row carries the `flowId` it was recorded as.",
           "inputSchema": obj(json!({ "group": {"type":"string"}, "mode": {"type":"string","enum":["parallel","sequential"]} }), json!(["group"])) },
-        { "name": "intruder_run", "description": "Run an Intruder attack. Mark positions in `raw` with the section sign §. type: sniper|battering|pitchfork|cluster. payloads: a list of lines (one set) or a list of lists (a set per position). Each result row carries the `flowId` it was recorded as, so an outlier can be read with history_get rather than hunted for in history_list.",
-          "inputSchema": obj(json!({ "raw": {"type":"string"}, "target": {"type":"string"}, "flowId": {"type":"integer"}, "type": {"type":"string"}, "payloads": {}, "concurrency": {"type":"integer"} }), json!([])) },
+        { "name": "intruder_run", "description": "Run an Intruder attack. Mark positions in `raw` with the section sign §. type: sniper|battering|pitchfork|cluster. payloads: a list of lines (one set) or a list of lists (a set per position). Each result row carries the `flowId` it was recorded as, so an outlier can be read with history_get rather than hunted for in history_list. `delayMs` throttles the attack when the target rate-limits: it is the smallest gap between two requests leaving, paced across the whole attack rather than per thread, so a limit of 20 requests per 5 seconds is delayMs=250 whatever `concurrency` is.",
+          "inputSchema": obj(json!({ "raw": {"type":"string"}, "target": {"type":"string"}, "flowId": {"type":"integer"}, "type": {"type":"string"}, "payloads": {}, "concurrency": {"type":"integer"}, "delayMs": {"type":"integer"} }), json!([])) },
         { "name": "passive_findings", "description": "List passive-scan findings (from the last scan). Filter by severity. Paged: `count` is every matching finding, and when `hasMore` is true pass the returned `nextOffset` back as `offset`. An index is right here, unlike the flow lists, because this array is only ever replaced wholesale by passive_scan.",
           "inputSchema": obj(json!({ "severity": {"type":"string","enum":["high","medium","low","info"]}, "limit": {"type":"integer"}, "offset": {"type":"integer"} }), json!([])) },
         { "name": "passive_scan", "description": "Run the passive scan over all captured flows now (secrets, tokens, risky headers) and store the findings.", "inputSchema": obj(json!({}), json!([])) },
@@ -2945,7 +2964,16 @@ Run an Intruder attack (see Intruder positions and attack types).
 
 Arguments: `raw` plus `target`, or `flowId`; `type` (string: `sniper` default,
 `battering`, `pitchfork` or `cluster`); `payloads` (a list of strings, or a list
-of lists); `concurrency` (integer, 1 to 50, default 10).
+of lists); `concurrency` (integer, 1 to 50, default 10); `delayMs` (integer, 0 to
+60000, default 0).
+
+`delayMs` is for a target that rate-limits. It is the smallest gap between two
+requests leaving, and it paces the attack as a whole rather than each thread, so
+a published limit converts directly: 20 requests per 5 seconds is one per 250 ms,
+so `delayMs: 250`, and that holds whatever `concurrency` is set to. A slow target
+can make the real rate lower than asked, never higher. Reach for this instead of
+dropping `concurrency` to 1, which only slows the attack to one request per delay
+plus a round trip and still says nothing about the rate.
 
 Returns:
 
@@ -2962,7 +2990,8 @@ Example arguments (sniper over one position):
       "raw": "GET /user?id=§1§ HTTP/1.1\nHost: example.com\n\n",
       "type": "sniper",
       "payloads": ["1", "2", "3", "9999"],
-      "concurrency": 10
+      "concurrency": 10,
+      "delayMs": 250
     }
 
 ### passive_scan
@@ -3158,6 +3187,7 @@ in the JSON-RPC `error` field with a numeric code.
 mod tests {
     use super::*;
     use crate::e2e::{test_ctx, test_ctx_with_log};
+    use std::time::Duration;
 
     /// Every tool but `history_image` answers with JSON as text, and these tests read
     /// that text. This shadows the dispatcher of the same name so they say what they
@@ -3185,6 +3215,44 @@ mod tests {
         static N: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         format!("{nanos}-{}", N.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[test]
+    fn the_intruder_delay_is_bounded_and_off_by_default() {
+        let d = |v: Value| intruder_delay(&json!({ "delayMs": v }));
+        assert_eq!(intruder_delay(&json!({})), Duration::ZERO, "no throttle unless asked for");
+        assert_eq!(d(json!(250)), Duration::from_millis(250), "20 requests per 5 seconds");
+        assert_eq!(d(json!(10_000_000)), Duration::from_millis(MAX_DELAY_MS), "capped, not parked");
+        // arg_u64 falls back on anything it cannot read as an unsigned integer, which for
+        // a throttle is the right direction: a malformed value means no delay, not a stall.
+        for bad in [json!(-5), json!("250"), json!(null), json!(1.5)] {
+            assert_eq!(d(bad.clone()), Duration::ZERO, "{bad}");
+        }
+    }
+
+    /// The point of the throttle: four requests at 120 ms apart cannot finish sooner than
+    /// the three gaps between them. Nothing is listening on port 1, so every send fails at
+    /// once and the elapsed time is the pace rather than the network.
+    ///
+    /// A lower bound only. An upper bound here would be a test of how busy the machine is.
+    #[tokio::test]
+    async fn intruder_paces_the_whole_attack_not_each_thread() {
+        let c = ctx();
+        let args = json!({
+            "target": "http://127.0.0.1:1",
+            "raw": "GET /?id=\u{a7}1\u{a7} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "type": "sniper",
+            "payloads": ["a", "b", "c", "d"],
+            // Deliberately more threads than requests: with a per-thread sleep these four
+            // would all leave at once and this assertion would fail.
+            "concurrency": 10,
+            "delayMs": 120,
+        });
+        let started = Instant::now();
+        let out = call_tool(&c, "intruder_run", &args).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(jparse(&out)["sent"].as_u64(), Some(4));
+        assert!(elapsed >= Duration::from_millis(360), "four requests 120 ms apart took only {elapsed:?}");
     }
 
     #[tokio::test]

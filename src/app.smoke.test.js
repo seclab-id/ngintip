@@ -1467,6 +1467,7 @@ describe('UI smoke test', () => {
     tab.raw = 'POST /login HTTP/1.1\n\nuser=§admin§';
     tab.type = 'cluster';
     tab.concurrency = 4;
+    tab.delayMs = 250;
     tab.results = [{ status: 200, text: 'a very large response body', payloads: ['admin'] }];
     store.saveIntruder();
     await new Promise((r) => setTimeout(r, 450)); // past the 400ms debounce
@@ -1480,6 +1481,9 @@ describe('UI smoke test', () => {
     expect(saved.raw).toContain('§admin§');
     expect(saved.type).toBe('cluster');
     expect(saved.concurrency).toBe(4);
+    // The throttle is a property of the target, not of the session: a tab that needed
+    // 250 ms yesterday needs it today, and finding that out again costs a 3 minute ban.
+    expect(saved.delayMs).toBe(250);
     expect(saved.results, 'response bodies were persisted into the project').toBeUndefined();
     expect(saved.running).toBeUndefined();
     expect(saved.rawMode).toBeUndefined();

@@ -97,6 +97,34 @@
 </ul>
 <p>Each position gets its own wordlist, so a user list and a password list do not have to be the same length or shape.</p>
 
+<h2 id="rate">Threads and Delay</h2>
+<p>
+  <strong>Threads</strong> is how many replies may be outstanding at once. <strong>Delay</strong> is the smallest gap
+  between two requests leaving, in milliseconds, and it is there for a target that rate-limits.
+</p>
+<p>
+  Delay paces the attack as a whole rather than each thread, so a published limit converts straight into it: 20
+  requests per 5 seconds is one every 250 ms, so Delay is 250, and that holds whatever Threads is set to. The box
+  shows the rate it works out to, so you can check you divided it the right way round.
+</p>
+<p>
+  It is measured from when requests leave, not from when replies arrive. That matters: a pause after each response
+  would make the real gap the delay plus the round trip, so 250 ms against a slow target would quietly become one
+  request every half second and the attack would take twice as long as it needed to. Against a target slower than the
+  pace the real rate drops below what you asked for, which is the safe direction for a limit.
+</p>
+<p>
+  Turning Threads down to 1 is not the same thing and does not do the job: it serialises the attack without saying
+  anything about the rate, so the speed then depends on how fast the target answers. Leave Threads where it is and set
+  Delay. You can raise Delay while an attack is running, which is what to reach for when 429s start coming back, and
+  the new gap applies from the next request. Delay is saved with the tab, because a target that rate-limited yesterday
+  still does today.
+</p>
+<p>
+  The same setting is available to an agent as <code>delayMs</code> on the <a href="mcp.html">MCP</a>
+  <code>intruder_run</code> tool.
+</p>
+
 <h2 id="results">Results</h2>
 <p>
   Results land in a table you can sort and filter by status, length and time, which is usually how an interesting row

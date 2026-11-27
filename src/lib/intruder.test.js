@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   MARK,
+  MAX_DELAY_MS,
+  pacer,
+  rateHint,
   parseTemplate,
   stripMarkers,
   generate,
@@ -164,5 +167,83 @@ describe('null payloads without positions', () => {
     expect(g.count).toBe(2);
     // Substituted with the empty payload, not sent raw with the markers still in it.
     expect(g.requests[0].request).not.toContain('\u00a7');
+  });
+});
+
+describe('pacer', () => {
+  // A hand-wound clock, so these assert the schedule rather than the host's timing.
+  const clock = (start = 1000) => {
+    let t = start;
+    return { now: () => t, advance: (ms) => (t += ms) };
+  };
+
+  it('sends the first request at once and spaces the ones after it', () => {
+    const c = clock();
+    const wait = pacer(() => 250, c.now);
+    expect(wait()).toBe(0);
+    c.advance(10); // the reply came back fast
+    expect(wait()).toBe(240); // still leaves at the 250 ms slot
+  });
+
+  it('paces the attack as a whole, not each thread', () => {
+    // Four threads asking at the same instant must leave 250 ms apart, which is the
+    // whole point: 20 requests per 5 seconds is a limit on the total, not per thread.
+    const c = clock();
+    const wait = pacer(() => 250, c.now);
+    expect([wait(), wait(), wait(), wait()]).toEqual([0, 250, 500, 750]);
+  });
+
+  it('does not burst to catch up after a slow patch', () => {
+    const c = clock();
+    const wait = pacer(() => 250, c.now);
+    wait();
+    c.advance(5000); // one request hung for five seconds
+    expect(wait()).toBe(0); // the slot is long past: go now, do not fire a backlog
+    c.advance(10);
+    expect(wait()).toBe(240); // and carry on at the set pace
+  });
+
+  it('picks up a delay changed part way through an attack', () => {
+    const c = clock();
+    let delay = 250;
+    const wait = pacer(() => delay, c.now);
+    expect(wait()).toBe(0);
+    delay = 1000; // 429s started coming back, so the operator slowed it down
+    c.advance(250);
+    expect(wait()).toBe(0); // the 250 ms slot had arrived
+    c.advance(10);
+    expect(wait()).toBe(990); // the next one waits the new interval
+  });
+
+  it('treats nothing, a blank box and a negative number as no throttle', () => {
+    const c = clock();
+    for (const v of [0, null, undefined, '', NaN, -50]) {
+      const wait = pacer(() => v, c.now);
+      expect(wait(), String(v)).toBe(0);
+      expect(wait(), String(v)).toBe(0); // and keeps returning 0, not just the first time
+    }
+  });
+
+  it('caps an absurd delay instead of parking the attack', () => {
+    const c = clock();
+    const wait = pacer(() => 10 ** 9, c.now);
+    wait();
+    expect(wait()).toBe(MAX_DELAY_MS);
+  });
+});
+
+describe('rateHint', () => {
+  it('reads the interval back as the rate the limit was quoted in', () => {
+    // The case this feature exists for: 20 requests per 5 seconds.
+    expect(rateHint(250)).toBe('4/s');
+    expect(rateHint(100)).toBe('10/s');
+    expect(rateHint(1000)).toBe('1/s');
+    expect(rateHint(300)).toBe('3.3/s');
+    expect(rateHint(2000)).toBe('1 per 2s');
+    expect(rateHint(1500)).toBe('1 per 1.5s');
+  });
+
+  it('says nothing when there is no throttle', () => {
+    for (const v of [0, null, undefined, '', NaN, -5]) expect(rateHint(v), String(v)).toBe('');
   });
 });

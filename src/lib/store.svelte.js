@@ -8,7 +8,7 @@ import { scanFlow, compileRules, ruleError, SEVERITY_ORDER, flowInScope, DEFAULT
 import { inScope } from './scope.js';
 import { BUILTIN_RULES } from './passive-rules.js';
 import { toCurl } from './curl.js';
-import { generate, MAX_REQUESTS, defaultPayloadConfig, clearPositions } from './intruder.js';
+import { generate, MAX_REQUESTS, defaultPayloadConfig, clearPositions, pacer } from './intruder.js';
 import { followRequest, redirectInfo } from './redirect.js';
 import { BRAND, brandKey } from './brand.js';
 import { newInterceptRule, normalizeInterceptRule } from './interceptfilter.js';
@@ -362,7 +362,7 @@ function repeaterSnapshot({ tabs, activeId, groupColors, collapsedGroups }) {
 function intruderSnapshot({ tabs, activeId }) {
   return {
     activeId,
-    tabs: tabs.map(({ id, name, target, raw, type, sets, concurrency, collectionId }) => ({
+    tabs: tabs.map(({ id, name, target, raw, type, sets, concurrency, delayMs, collectionId }) => ({
       id,
       name,
       target,
@@ -370,6 +370,7 @@ function intruderSnapshot({ tabs, activeId }) {
       type,
       sets,
       concurrency,
+      delayMs,
       collectionId: collectionId ?? null,
     })),
   };
@@ -397,6 +398,8 @@ function makeIntruderTab(id, fields = {}) {
     type: 'sniper',
     sets: [defaultPayloadConfig()],
     concurrency: 10,
+    // Milliseconds between two requests leaving, 0 for no throttle. See `pacer`.
+    delayMs: 0,
     running: false,
     results: [],
     total: 0,
@@ -2847,6 +2850,7 @@ class Store {
       type: tab.type,
       sets: JSON.parse(JSON.stringify(tab.sets ?? [])),
       concurrency: tab.concurrency,
+      delayMs: tab.delayMs,
     });
   }
 
@@ -3390,11 +3394,20 @@ class Store {
     let filled = 0;
     const flush = () => (tab.results = results.slice(0, filled).filter(Boolean));
 
+    // Shared by every worker, so the throttle is a limit on the attack and not on each
+    // thread. Read live, so the delay can be raised while the attack is running.
+    const waitForTurn = pacer(() => tab.delayMs);
+
     const worker = async () => {
       while (tab.running) {
         const i = cursor++;
         if (i >= requests.length) break;
         const req = requests[i];
+        const wait = waitForTurn();
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        // Stop may have been pressed while this request was waiting its turn, and a
+        // throttled attack can sit here for a while.
+        if (!tab.running) break;
         const started = performance.now();
         let row;
         try {

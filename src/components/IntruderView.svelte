@@ -7,7 +7,7 @@
   import { splitMessage } from '../lib/message.js';
   import { toCurl } from '../lib/curl.js';
   import { fmtSize, statusClass } from '../lib/format.js';
-  import { ATTACK_TYPES, MARK, PAYLOAD_TYPES, MAX_REQUESTS, parseTemplate, wrapPosition, clearPositions, defaultPayloadConfig, countPayloads } from '../lib/intruder.js';
+  import { ATTACK_TYPES, MARK, PAYLOAD_TYPES, MAX_REQUESTS, MAX_DELAY_MS, parseTemplate, wrapPosition, clearPositions, defaultPayloadConfig, countPayloads, rateHint } from '../lib/intruder.js';
   import { tick } from 'svelte';
   import { BRAND, brandKey } from '../lib/brand.js';
   import * as api from '../lib/api.js';
@@ -553,7 +553,16 @@
     <select class="input type" bind:value={tab.type} title={ATTACK_TYPES.find((a) => a.id === tab.type)?.hint}>
       {#each ATTACK_TYPES as a}<option value={a.id}>{a.label}</option>{/each}
     </select>
-    <label class="conc">Threads <input class="input mono" type="number" min="1" max="200" bind:value={tab.concurrency} /></label>
+    <label class="conc" title="How many replies may be outstanding at once.">
+      Threads <input class="input mono" type="number" min="1" max="200" bind:value={tab.concurrency} />
+    </label>
+    <label
+      class="conc"
+      title="Smallest gap between two requests leaving, for a target that rate-limits. It paces the whole attack, not each thread, so the rate holds whatever Threads is set to. 0 is no throttle."
+    >
+      Delay <input class="input mono" type="number" min="0" max={MAX_DELAY_MS} step="50" bind:value={tab.delayMs} /> ms
+      {#if rateHint(tab.delayMs)}<span class="rate">= {rateHint(tab.delayMs)}</span>{/if}
+    </label>
     {#if tab.running}
       <button class="btn" onclick={() => store.stopAttack(tab)}>Stop</button>
       <span class="dim">{tab.sent} / {tab.total}</span>
@@ -859,6 +868,11 @@
   }
   .conc input {
     width: 60px;
+  }
+  .conc .rate {
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .error {
     color: var(--red);
