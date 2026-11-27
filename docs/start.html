@@ -134,6 +134,18 @@
   You can skip trusting it entirely by using the built-in browser, which runs in a throwaway profile that ignores
   certificate errors. That is the fastest path for a quick look at one target.
 </p>
+<h3>Certificates on the way out</h3>
+<p>
+  Everything above is the connection between your client and Ngintip. The connection from Ngintip onward to the target
+  is a separate one, and on that side <strong>Ngintip accepts whatever certificate the target presents</strong>:
+  expired, self-signed, wrong host, any issuer. That is deliberate, because a target with a broken certificate is one
+  you still need to be able to reach.
+</p>
+<p>
+  What follows from it is worth knowing. A flow in History says <code>https</code> either way, so it is not evidence
+  that the target's certificate was valid, and on a network you do not control it is not evidence that you reached the
+  target rather than something in between. When that question matters, check the certificate with another tool.
+</p>
 
 <h2 id="scope">Scope</h2>
 <p>
