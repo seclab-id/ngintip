@@ -52,7 +52,9 @@
     // After the strip has re-rendered with that group open, bring the tab into view: it
     // may well have been scrolled off the end, which is how it got lost in the first place.
     await tick();
-    tabsEl?.querySelector(`[data-tabid="${hit.id}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    // Optional call: jsdom has no scrollIntoView, and this runs after an await, so a
+    // missing one would surface as an unhandled rejection rather than as a failed jump.
+    tabsEl?.querySelector(`[data-tabid="${hit.id}"]`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }
   function searchKey(e) {
     e.stopPropagation();
