@@ -18,10 +18,50 @@
   import { redirectInfo } from '../lib/redirect.js';
   import { toCurl } from '../lib/curl.js';
   import { HIGHLIGHTS } from '../lib/colors.js';
+  import { searchTabs, searchScope } from '../lib/repeatersearch.js';
+  import { tick } from 'svelte';
 
   const rep = store.repeater;
   let tab = $derived(rep.tabs.find((t) => t.id === rep.activeId) ?? rep.tabs[0]);
   let renaming = $state(null);
+  // Tab search. A panel rather than a filter of the strip: the strip shows one short
+  // name per tab, so filtering it could only ever match names, while the tab you are
+  // hunting for is usually identified by what is in its request. A list can also say
+  // WHERE each tab matched, and can reach a tab inside a collapsed group.
+  let search = $state(null); // { q, sel } while open
+  let searchHits = $derived(search ? searchTabs(rep.tabs, search.q) : []);
+  // Clamped on read: the list shrinks as you type, and a stale index would otherwise
+  // leave nothing highlighted and Enter doing nothing.
+  let searchSel = $derived(searchHits.length ? Math.min(search?.sel ?? 0, searchHits.length - 1) : 0);
+
+  function openSearch() {
+    search = { q: '', sel: 0 };
+  }
+  function moveSearch(by) {
+    if (!search || !searchHits.length) return;
+    search.sel = (searchSel + by + searchHits.length) % searchHits.length;
+  }
+  async function gotoHit(hit) {
+    // A match can be inside a collapsed group, where selecting the tab would leave it
+    // active and still nowhere to be seen. Open the group first.
+    if (hit.group && isCollapsed(hit.group)) {
+      rep.collapsedGroups = rep.collapsedGroups.filter((n) => n !== hit.group);
+    }
+    rep.activeId = hit.id;
+    search = null;
+    // After the strip has re-rendered with that group open, bring the tab into view: it
+    // may well have been scrolled off the end, which is how it got lost in the first place.
+    await tick();
+    tabsEl?.querySelector(`[data-tabid="${hit.id}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  function searchKey(e) {
+    e.stopPropagation();
+    if (e.key === 'Escape') search = null;
+    else if (e.key === 'ArrowDown') (e.preventDefault(), moveSearch(1));
+    else if (e.key === 'ArrowUp') (e.preventDefault(), moveSearch(-1));
+    else if (e.key === 'Enter' && searchHits[searchSel]) (e.preventDefault(), gotoHit(searchHits[searchSel]));
+  }
+
   let capture = $state(null);
   let menu = $state(null);
   // The tab bar: a vertical mouse wheel scrolls it sideways when there are more
@@ -594,6 +634,11 @@
       // Cmd/Ctrl+R duplicates the active tab (and never reloads the webview).
       e.preventDefault();
       store.duplicateRepeaterTab(tab);
+    } else if ((e.metaKey || e.ctrlKey) && (e.key === 'p' || e.key === 'P')) {
+      // Cmd/Ctrl+P, the editor's "go to tab". Deliberately not Cmd+F: that is already
+      // the find bar inside a pane, which answers where in THIS message.
+      e.preventDefault();
+      search = search ? null : { q: '', sel: 0 };
     }
   }
 
@@ -726,6 +771,18 @@
     {/each}
     <div class="dropzone" class:drop-on={dragOver === 'ungroup'} data-ungroup title="Drop here to take a tab out of its group"></div>
     <button class="add" title="New tab" aria-label="New tab" onclick={() => store.addRepeaterTab()}>+</button>
+    <button
+      class="add findtabs"
+      class:on={!!search}
+      title="Search every tab by name, target or content (Cmd/Ctrl+P)"
+      aria-label="Search all tabs"
+      aria-expanded={!!search}
+      onclick={() => (search ? (search = null) : openSearch())}
+    >
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7" /><path d="M20 20l-4.3-4.3" />
+      </svg>
+    </button>
   </div>
 
   {#if isWs}
@@ -1014,6 +1071,59 @@
   </div>
 </div>
 
+{#if search}
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div class="tabfind-back" onclick={() => (search = null)}>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="tabfind" onclick={(e) => e.stopPropagation()}>
+      <input
+        class="input tabfind-q"
+        bind:value={search.q}
+        oninput={() => search && (search.sel = 0)}
+        use:focusSelect
+        placeholder="Search all {rep.tabs.length} tabs"
+        spellcheck="false"
+        aria-label="Search all tabs"
+        onkeydown={searchKey}
+      />
+      {#if searchHits.length}
+        <div class="tabfind-list" role="listbox" aria-label="Matching tabs">
+          {#each searchHits as h, i (h.id)}
+            <button
+              class="hit"
+              class:sel={i === searchSel}
+              role="option"
+              aria-selected={i === searchSel}
+              onclick={() => gotoHit(h)}
+              onmouseenter={() => search && (search.sel = i)}
+            >
+              <span class="hit-head">
+                {#if h.group}<span class="hit-group">{h.group}</span>{/if}
+                <span class="hit-name">{h.name}</span>
+                {#if h.kind === 'ws'}<span class="hit-kind">WS</span>{/if}
+                <span class="hit-where">{h.where}</span>
+              </span>
+              <!-- Three plain strings, marked by Svelte rather than by building HTML:
+                   this text is a message somebody else wrote. -->
+              <span class="hit-snip mono">{h.before}<mark>{h.hit}</mark>{h.after}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+      <span class="tabfind-foot dim">
+        {#if !search.q.trim()}
+          Searches {searchScope}. Not each tab's send history.
+        {:else if !searchHits.length}
+          No tab matches. Searches {searchScope}, so a request that was only ever sent, and
+          is not the one the tab is holding now, will not be found here.
+        {:else}
+          {searchHits.length} of {rep.tabs.length} tabs. Up and down to move, Enter to open.
+        {/if}
+      </span>
+    </div>
+  </div>
+{/if}
+
 {#if menu}
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
 {/if}
@@ -1289,6 +1399,96 @@
   .add:hover {
     background: var(--bg-hover);
     color: var(--text);
+  }
+  .findtabs.on {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .findtabs svg {
+    display: block;
+    margin: auto;
+  }
+  .tabfind-back {
+    position: fixed;
+    inset: 0;
+    z-index: 210;
+    background: rgb(0 0 0 / 0.4);
+  }
+  .tabfind {
+    display: grid;
+    gap: 8px;
+    width: min(680px, calc(100vw - 32px));
+    /* Under the tab bar rather than centred: it is about the tab bar. Fixed, so a
+       scrolling or wrapped strip cannot clip it. */
+    margin: 64px auto 0;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--bg-elev);
+    box-shadow: 0 18px 50px rgb(0 0 0 / 0.45);
+    font-size: 12px;
+  }
+  .tabfind-list {
+    display: grid;
+    max-height: min(52vh, 420px);
+    overflow: auto;
+    gap: 2px;
+  }
+  .hit {
+    display: grid;
+    gap: 2px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+  }
+  .hit.sel {
+    background: var(--bg-hover);
+  }
+  .hit-head {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+  }
+  .hit-group {
+    color: var(--text-faint);
+  }
+  .hit-group::after {
+    content: '/';
+    margin-left: 6px;
+  }
+  .hit-name {
+    font-weight: 600;
+  }
+  .hit-kind,
+  .hit-where {
+    color: var(--text-faint);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .hit-where {
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+  .hit-snip {
+    overflow: hidden;
+    color: var(--text-dim);
+    font-size: 11px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hit-snip mark {
+    background: var(--accent);
+    color: var(--bg);
+    border-radius: 2px;
+  }
+  .tabfind-foot {
+    font-size: 11px;
   }
   .target {
     width: min(460px, 50%);

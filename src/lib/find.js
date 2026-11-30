@@ -11,11 +11,18 @@
  *   - word: whole-word only (wraps the pattern in \b...\b).
  * Returns { ranges, count, error } (error = true only for an invalid regex).
  */
+/**
+ * Escape a literal query so it can be dropped into a RegExp. Exported so the Repeater
+ * tab search treats what you type exactly as this find bar does, from one rule rather
+ * than from two copies that drift.
+ */
+export const escapeLiteral = (query) => query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 export function matchRanges(text, query, opts = {}) {
   if (!query) return { ranges: [], count: 0 };
   let re;
   try {
-    let pattern = opts.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    let pattern = opts.regex ? query : escapeLiteral(query);
     if (opts.word) pattern = `\\b(?:${pattern})\\b`;
     re = new RegExp(pattern, opts.caseSensitive ? 'g' : 'gi');
   } catch {

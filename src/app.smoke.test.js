@@ -798,6 +798,76 @@ describe('UI smoke test', () => {
     await settle();
   });
 
+  it('searches every Repeater tab and jumps to the one picked', async () => {
+    store.view = 'repeater';
+    await settle();
+    const rep = store.repeater;
+    // This file shares one mounted app, so everything touched here is put back at the end.
+    const before = {
+      ids: rep.tabs.map((t) => t.id),
+      tabs: rep.tabs.map((t) => ({ id: t.id, raw: t.raw, group: t.group })),
+      activeId: rep.activeId,
+      collapsed: [...(rep.collapsedGroups ?? [])],
+    };
+    while (rep.tabs.length < 3) store.addRepeaterTab();
+    const [a, b, c] = rep.tabs;
+    // Three tabs whose names say nothing, which is the situation this is for.
+    a.raw = 'GET /health HTTP/1.1\nHost: x\n\n';
+    b.raw = 'POST /api/login HTTP/1.1\nHost: x\n\nuser=admin&pass=hunter2';
+    b.group = 'Tabsearch';
+    c.raw = 'GET /static/app.js HTTP/1.1\nHost: x\n\n';
+    rep.activeId = a.id;
+    // Collapsed, so the jump has to open the group as well as select the tab.
+    rep.collapsedGroups = ['Tabsearch'];
+    await settle();
+
+    document.querySelector('.repeater .tabs .findtabs').click();
+    await settle();
+    const q = document.querySelector('.tabfind-q');
+    expect(q, 'the tab search panel did not open').toBeTruthy();
+
+    q.value = 'hunter2';
+    q.dispatchEvent(new Event('input', { bubbles: true }));
+    await settle();
+    const hits = $$('.tabfind .hit');
+    expect(hits).toHaveLength(1);
+    expect(hits[0].textContent).toContain('Tabsearch');
+    // The snippet marks the match, and marks it as text rather than as markup.
+    expect(hits[0].querySelector('.hit-snip mark').textContent).toBe('hunter2');
+
+    hits[0].click();
+    await settle();
+    expect(rep.activeId, 'did not jump to the matching tab').toBe(b.id);
+    expect(rep.collapsedGroups, 'jumped into a group that stayed collapsed').not.toContain('Tabsearch');
+    expect(document.querySelector('.tabfind'), 'the panel stayed open after the jump').toBeFalsy();
+
+    // Cleanup.
+    for (const t of [...rep.tabs]) if (!before.ids.includes(t.id)) store.closeRepeaterTab(t.id);
+    for (const saved of before.tabs) {
+      const t = rep.tabs.find((x) => x.id === saved.id);
+      if (t) Object.assign(t, { raw: saved.raw, group: saved.group });
+    }
+    rep.activeId = before.activeId;
+    rep.collapsedGroups = before.collapsed;
+    store.view = 'history';
+    await settle();
+  });
+
+  it('opens tab search on Cmd/Ctrl+P and closes it on Escape', async () => {
+    store.view = 'repeater';
+    await settle();
+    // Cmd+F is the find bar inside a pane, so tab search deliberately takes P.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true }));
+    await settle();
+    const q = document.querySelector('.tabfind-q');
+    expect(q).toBeTruthy();
+    q.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await settle();
+    expect(document.querySelector('.tabfind')).toBeFalsy();
+    store.view = 'history';
+    await settle();
+  });
+
   it('finds text in the Repeater request editor (Ctrl+F) and has a bottom Find bar', async () => {
     store.view = 'repeater';
     await settle();
