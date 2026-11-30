@@ -32,10 +32,14 @@
     if (!store.browser.opened) return;
     return pollVisible(() => {
       api.browserRunning().then((r) => {
-        if (store.browser.opened !== r) store.browser = { ...store.browser, opened: r };
+        if (store.browser.opened !== r) store.browser = { ...store.browser, opened: r, proxy: r ? store.browser.proxy : null };
       }).catch(() => {});
     }, 3000);
   });
+
+  // The open browser is wired to an address nothing serves any more (the listener was
+  // edited, disabled or stopped under it). { host, port } it is still sending to, or null.
+  let stranded = $derived(store.browserStranded);
 
   // In-pane find. The bottom-bar Find button opens search on whichever req/res pane
   // was last interacted with (Cmd/Ctrl+F targets the hovered pane directly).
@@ -332,17 +336,25 @@
       </button>
     {/if}
     <div class="spacer"></div>
+    <!-- Three states, because "Browser opened" was being shown for a window that could
+         no longer reach the proxy: stranded (the listener moved under it), open, or not
+         open. `browserStranded` carries the address it is still sending to. -->
     <button
       class="btn sm browser-btn"
-      class:on={store.browser.opened}
+      class:on={store.browser.opened && !stranded}
+      class:stale={!!stranded}
       title={!store.browser.exists
         ? 'Set up a browser engine, then launch it wired to the proxy'
+        : stranded
+        ? `The open browser still sends through ${stranded.host}:${stranded.port}, which nothing is listening on. A browser cannot be re-pointed while it runs, so click to open a new window on ${store.proxy.host}:${store.proxy.port} and close the old one.`
         : store.browser.opened
         ? 'A browser is open and wired to the proxy (click to open another window)'
-        : 'Launch a browser wired to the proxy so its traffic is recorded'}
+        : store.proxy.running
+        ? 'Launch a browser wired to the proxy so its traffic is recorded'
+        : 'Start the proxy and launch a browser wired to it'}
       onclick={() => store.openPentestBrowser()}
     >
-      🌐 {store.browser.exists ? (store.browser.opened ? 'Browser opened' : 'Open browser') : 'Set up browser'}
+      🌐 {!store.browser.exists ? 'Set up browser' : stranded ? 'Reopen browser' : store.browser.opened ? 'Browser opened' : 'Open browser'}
     </button>
     <button class="btn ghost sm" title="Delete every request in History (asks first)" onclick={() => store.askClear()} disabled={!store.flows.length}>Clear</button>
   </div>
@@ -729,6 +741,14 @@
   .btn.on {
     background: var(--accent-soft);
     color: var(--accent);
+  }
+  /* A browser that is open but can no longer reach the proxy. Amber rather than the
+     accent, because "Browser opened" in accent blue is exactly the reassurance that
+     made this state hard to spot. */
+  .browser-btn.stale {
+    border-color: var(--amber);
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    color: var(--amber);
   }
   .adv {
     display: flex;

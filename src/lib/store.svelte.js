@@ -18,6 +18,7 @@ import { dirOf } from './projectName.js';
 import { renderPng } from './flowimage.js';
 import { SAVED_COLUMNS } from './organizer.js';
 import { isHandshakeRequest, isSocketUrl, requestPath, socketAddress } from './wsframe.js';
+import { proxyReachable, proxyUrl, strandedMessage, whyNoListener } from './net.js';
 
 // Extension scope surfaces (must match Rust's Surface tokens), in canonical order.
 export const EXT_SURFACES = ['proxy', 'interceptor', 'repeater', 'intruder'];
@@ -493,7 +494,10 @@ class Store {
   mcp = $state({ running: false, port: 8082, docsPath: '/docs' });
   // Browser engine: a Chromium binary the History "Open browser" button launches
   // wired to the proxy. Downloading state drives the Settings progress UI.
-  browser = $state({ path: '', exists: false, flags: '', canDownload: true, downloading: false, downloadPct: null, downloadError: '', opened: false });
+  // `proxy` is the { host, port } the OPEN window was launched against. Chromium reads
+  // --proxy-server once at launch, so editing the listener afterwards leaves that window
+  // talking to an address nobody serves; `browserStranded` below is how the UI notices.
+  browser = $state({ path: '', exists: false, flags: '', canDownload: true, downloading: false, downloadPct: null, downloadError: '', opened: false, proxy: null });
   // Chrome DevTools Protocol for the launched browser (per project; default off). When
   // on, the browser is launched with --remote-debugging-port=<port> on 127.0.0.1.
   cdp = $state({ enabled: false, port: 9222 });
@@ -527,6 +531,19 @@ class Store {
     const up = list.filter((l) => l.running);
     const primary = up[0] ?? list[0];
     return { running: up.length > 0, host: primary?.host ?? '127.0.0.1', port: primary?.port ?? 8080 };
+  }
+
+  /** The { host, port } an open browser was launched against when nothing serves that
+   *  address any more, else null.
+   *
+   *  A browser takes --proxy-server at launch and has no way to be re-pointed, so a
+   *  listener that is edited, disabled, deleted or stopped leaves the window sending to
+   *  a closed port. Every page in it then fails with ERR_PROXY_CONNECTION_FAILED and
+   *  nothing on screen explains why, which is the bug this answers. */
+  get browserStranded() {
+    const at = this.browser.opened ? this.browser.proxy : null;
+    if (!at) return null;
+    return proxyReachable(this.listeners, at) ? null : at;
   }
 
   /** The exposure worth warning about, or null. The backend classifies each bind
@@ -850,6 +867,7 @@ class Store {
     } catch (e) {
       this.proxyError = String(e);
     }
+    this.#warnIfBrowserStranded();
   }
 
   /** Add a new listener on `host:port` and start it. */
@@ -857,9 +875,23 @@ class Store {
     this.proxyError = null;
     try {
       this.listeners = await api.addListener(host, Number(port));
+      // The backend appends the new listener, so it is the last row it reports back.
+      this.#warnIfPortMoved(this.listeners.at(-1), Number(port));
     } catch (e) {
       this.proxyError = String(e);
     }
+  }
+
+  /** Say so when the backend could not have the port that was asked for.
+   *
+   *  `bind_proxy` rolls forward up to 20 ports so a busy port cannot keep the app down,
+   *  and it only logged the substitution. The listener row then shows a port the operator
+   *  never typed, which is the other half of "I changed the port and nothing works": the
+   *  device or browser they configured by hand is still pointed at the port they asked
+   *  for. */
+  #warnIfPortMoved(listener, want) {
+    if (!listener?.running || !Number.isFinite(want) || Number(listener.port) === want) return;
+    this.#notify(`Port ${want} is in use. This listener is on ${listener.host}:${listener.port} instead.`, true);
   }
 
   /** Delete a listener by id. */
@@ -870,6 +902,7 @@ class Store {
     } catch (e) {
       this.proxyError = String(e);
     }
+    this.#warnIfBrowserStranded();
   }
 
   /** Enable (start) or disable (stop) one listener. */
@@ -880,6 +913,7 @@ class Store {
     } catch (e) {
       this.proxyError = String(e);
     }
+    this.#warnIfBrowserStranded();
   }
 
   /** Edit a listener's host/port (rebinds if it was running). */
@@ -887,9 +921,15 @@ class Store {
     this.proxyError = null;
     try {
       this.listeners = await api.updateListener(id, host, Number(port));
+      this.#warnIfPortMoved(this.listeners.find((l) => l.id === id), Number(port));
     } catch (e) {
+      // The backend stops the old socket before it binds the new address, so a failure
+      // here leaves the listener DOWN on an address that was saved. Reporting the error
+      // is not enough on its own; the stranded-browser check below is what tells the
+      // operator their open window is now talking to nothing.
       this.proxyError = String(e);
     }
+    this.#warnIfBrowserStranded();
   }
 
   // ---- Hostname overrides (app config) ----
@@ -1040,6 +1080,7 @@ class Store {
     this.extensions.log = '';
     // release_project killed the browsers; this is the window's half of that teardown.
     this.browser.opened = false;
+    this.browser.proxy = null;
     // #syncListeners only ever sets this, so without clearing it here project A's bind
     // failure is still on screen in project B.
     this.proxyError = null;
@@ -1478,27 +1519,55 @@ class Store {
   }
 
   /** Launch the pentest browser (from the History toolbar). Ensures the proxy is
-   *  running; if no browser is configured, sends the user to set one up. */
+   *  running; if no browser is configured, sends the user to set one up. Resolves true
+   *  when a window was launched. */
   async openPentestBrowser(url, profile) {
     if (!this.browser.exists) {
       this.#notify('Set up a browser first (Settings > Browser Engine)', true);
       this.settingsSection = 'browser';
       this.view = 'settings';
-      return;
+      return false;
     }
+    // The last bind failure, read BEFORE the start attempt: `startProxy` clears it on the
+    // way in, and a port that was already reported as in use is the most useful thing
+    // there is to say about why nothing is listening.
+    const lastError = this.proxyError;
     if (!this.proxy.running) await this.startProxy();
-    const host = ['0.0.0.0', '::', ''].includes(this.proxy.host) ? '127.0.0.1' : this.proxy.host;
+    // Launching into an address nothing is listening on is worse than not launching: the
+    // window opens, looks fine, and fails every page with ERR_PROXY_CONNECTION_FAILED,
+    // which reads as a broken app. Refuse with the reason, and land on the screen that
+    // fixes it. `startProxy` above has already had its chance, so reaching here means
+    // there is a configuration problem and not merely a stopped proxy.
+    const blocked = whyNoListener(this.listeners, this.proxyError || lastError);
+    if (blocked) {
+      this.#notify(`${blocked} No browser was opened.`, true);
+      this.openListenerSettings();
+      return false;
+    }
+    const { host, port } = this.proxy;
     // A named profile is explicit; otherwise use the persistent default when enabled,
     // else a throwaway profile (null).
     const prof = profile !== undefined ? profile : this.profiles.persist ? 'default' : null;
     try {
       const cdpPort = this.cdp.enabled ? this.cdp.port : null;
-      await api.launchBrowser(`http://${host}:${this.proxy.port}`, url ?? null, cdpPort, prof);
-      this.browser = { ...this.browser, opened: true };
+      await api.launchBrowser(proxyUrl(host, port), url ?? null, cdpPort, prof);
+      // Remember where this window was pointed, so a later listener edit can be seen to
+      // have stranded it (see `browserStranded`).
+      this.browser = { ...this.browser, opened: true, proxy: { host, port } };
       this.#notify(prof ? `Browser launched (profile "${prof}") - traffic recorded` : 'Browser launched - its traffic is now recorded');
+      return true;
     } catch (e) {
       this.#notify(String(e), true);
+      return false;
     }
+  }
+
+  /** Say so when a listener change has just stranded the open browser. Called after
+   *  every listener mutation: the window cannot follow the proxy to a new address, and
+   *  staying silent is what made this look like a bug in the browser engine. */
+  #warnIfBrowserStranded() {
+    const at = this.browserStranded;
+    if (at) this.#notify(strandedMessage(at, this.listeners), true);
   }
 
   async saveAuth(auth) {
@@ -1934,7 +2003,7 @@ class Store {
     await this.#flushVault();
     // Closing the project also closes any browser this app launched.
     await api.closeLaunchedBrowsers().catch(() => {});
-    this.browser = { ...this.browser, opened: false };
+    this.browser = { ...this.browser, opened: false, proxy: null };
     this.view = 'history';
     this.chooser = true;
   }

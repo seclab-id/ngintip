@@ -101,6 +101,21 @@
   Chrome, Chromium, Edge and Brave all qualify: they are the same engine, and the proxy flags are identical.
 </p>
 
+<h3>It needs a listener, and it keeps the one it got</h3>
+<p>
+  The browser is launched with the proxy address passed on its command line, so there has to be a listener running to
+  pass. If there is none, Ngintip says so and opens the listener settings instead of launching: a browser pointed at a
+  closed port opens perfectly and then fails every page with <code>ERR_PROXY_CONNECTION_FAILED</code>, which looks
+  like a broken browser rather than a missing listener.
+</p>
+<p>
+  A Chromium reads that address once, at launch, and offers no way to be moved to another one while it runs. So if you
+  change the listener's port or host, disable it, delete it or stop the proxy, the window that is already open keeps
+  sending to the old address and stops working. Ngintip notices: the History button turns amber and reads
+  <strong>Reopen browser</strong>, and the listener settings say which address that window is still using. Close it and
+  open it again to pick up the new one.
+</p>
+
 <h2 id="where">Where it looks</h2>
 <table class="specs wide">
   <thead><tr><th scope="col">Platform</th><th scope="col">Checked, in this order</th></tr></thead>

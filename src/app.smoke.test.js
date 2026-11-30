@@ -33,6 +33,9 @@ const exposureOf = (host) => {
 };
 const withExposure = (l) => ({ ...l, exposure: exposureOf(l.host) });
 let mockListeners = [{ id: 'default', host: '0.0.0.0', port: 8080, enabled: true, running: true, exposure: 'all' }];
+// What `browser_running` reports. Off by default so the launched-browser poll settles to
+// "closed" and no test inherits an open window from another.
+let mockBrowserRunning = false;
 // Fake Organizer: the backend owns it (src-tauri/src/organizer.rs); same ops and rules.
 const org = { rev: 0, collections: [], activeId: null };
 let orgSeq = 0;
@@ -176,7 +179,7 @@ const backend = {
   download_browser: () => ({ path: '/tmp/browser/chrome', exists: true, flags: '', canDownload: true }),
   launch_browser: () => null,
   close_launched_browsers: () => null,
-  browser_running: () => false,
+  browser_running: () => mockBrowserRunning,
   list_flows: () => flows,
   logs: () => [],
   clear_logs: () => null,
@@ -2972,6 +2975,77 @@ describe('UI smoke test', () => {
     await settle();
     await click(buttonWith('🌐 Open browser'));
     expect(calls).toContain('launch_browser');
+    // Leave the shared app as this suite found it: the launch records an open window,
+    // and the listener tests below would otherwise see it as stranded.
+    store.browser = { ...store.browser, opened: false, proxy: null };
+    await settle();
+  });
+
+  it('browser engine: refuses to launch with no listener, and flags the open window when the listener moves', async () => {
+    // A browser takes --proxy-server at launch and cannot be re-pointed, so both of these
+    // used to end in a window full of ERR_PROXY_CONNECTION_FAILED with nothing on screen
+    // explaining it.
+    const savedBrowser = { ...store.browser };
+    const savedListeners = mockListeners;
+    const savedView = store.view;
+    try {
+      store.browser = { ...store.browser, exists: true, path: '/usr/bin/google-chrome', opened: false, proxy: null };
+      // The History poll asks the backend whether the launched window is still up, and it
+      // fires at once, so without this it would immediately report the window closed.
+      mockBrowserRunning = true;
+
+      // 1. No listener at all: refuse, say why, and land on the screen that adds one.
+      mockListeners = [];
+      store.listeners = [];
+      store.view = 'history';
+      await settle();
+      const before = (await invokeCallsForImpl('launch_browser')).length;
+      await click(buttonWith('🌐 Open browser'));
+      expect((await invokeCallsForImpl('launch_browser')).length).toBe(before);
+      expect(store.view).toBe('settings');
+      expect($('.card h2')?.textContent).toBe('Proxy listener');
+      expect(store.notice?.text).toMatch(/No proxy listener/);
+
+      // 2. With a listener up it launches, at loopback for this wildcard bind.
+      mockListeners = [{ id: 'default', host: '0.0.0.0', port: 8080, enabled: true, running: true, exposure: 'all' }];
+      store.listeners = mockListeners;
+      store.view = 'history';
+      await settle();
+      await click(buttonWith('🌐 Open browser'));
+      const launch = await invokeCallsForImpl('launch_browser');
+      expect(launch.at(-1)[1].proxy).toBe('http://127.0.0.1:8080');
+      expect(buttonWith('🌐 Browser opened')).toBeTruthy();
+
+      // 3. Move the listener's port under it: the button stops claiming to be wired up.
+      await store.updateListener('default', '0.0.0.0', 8090);
+      await settle();
+      expect(store.browserStranded).toEqual({ host: '0.0.0.0', port: 8080 });
+      const btn = buttonWith('🌐 Reopen browser');
+      expect(btn).toBeTruthy();
+      expect(btn.classList.contains('stale')).toBe(true);
+      expect(btn.classList.contains('on')).toBe(false);
+      // And the listener screen, where the edit was made, says so too.
+      store.view = 'settings';
+      store.settingsSection = 'listener';
+      await settle();
+      expect(text()).toContain('The open browser is not going through the proxy any more.');
+
+      // 4. Reopening clears it, on the new address.
+      store.view = 'history';
+      await settle();
+      await click(buttonWith('🌐 Reopen browser'));
+      expect((await invokeCallsForImpl('launch_browser')).at(-1)[1].proxy).toBe('http://127.0.0.1:8090');
+      expect(store.browserStranded).toBeNull();
+    } finally {
+      mockBrowserRunning = false;
+      store.browser = savedBrowser;
+      mockListeners = savedListeners;
+      store.listeners = savedListeners;
+      store.view = savedView;
+      store.settingsSection = null;
+      store.notice = null;
+      await settle();
+    }
   });
 
   it('a toast is not taken off screen by the previous toast\'s timer', async () => {

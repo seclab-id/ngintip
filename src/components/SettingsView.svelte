@@ -656,6 +656,17 @@
     </div>
 
     {#if store.proxyError}<p class="error">{store.proxyError}</p>{/if}
+    <!-- A browser takes --proxy-server at launch and cannot be re-pointed, so editing a
+         listener here silently cuts off a window that is already open. This is the screen
+         where that edit is made, so it is the screen that has to say so. -->
+    {#if store.browserStranded}
+      <div class="warn">
+        <strong>The open browser is not going through the proxy any more.</strong>
+        It still sends to <span class="mono">{store.browserStranded.host}:{store.browserStranded.port}</span>, which nothing is
+        listening on. A browser cannot be moved to a new proxy address while it runs, so close that window and open it again
+        from History.
+      </div>
+    {/if}
     {#if exposed}
       <div class="warn" class:danger={!store.config.auth.enabled}>
         {#if store.exposure === 'all'}
