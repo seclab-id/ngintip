@@ -316,7 +316,9 @@
   .warnbtn {
     border-color: var(--amber);
     background: var(--amber);
-    color: #fff;
+    /* Dark ink, not white: amber is a light fill and white on it is close to unreadable
+       in the dark theme. The consent dialog's own Yes button carries the same pair. */
+    color: #17120a;
     font-weight: 600;
   }
   .ext-head {

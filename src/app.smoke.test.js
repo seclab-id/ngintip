@@ -2429,6 +2429,12 @@ describe('UI smoke test', () => {
       expect(items[0]).toContain('/Users/someone-else/sign.py');
       expect(items[0]).toContain('gone; it runs from the copy inside the project');
       expect(items[1]).toContain('no file on this machine');
+      // Not the plain alert: the sheet shows a chip per row, both of them flagged here,
+      // and the status line sits in the footer bar with the buttons.
+      expect([...d.querySelectorAll('.items li .tag')].map((t) => t.textContent)).toEqual(['in the project', 'in the project']);
+      expect(d.querySelectorAll('.items li.flag')).toHaveLength(2);
+      expect(d.querySelector('.bar .foot')?.textContent).toMatch(/Nothing has been started yet/);
+      expect(d.querySelector('.bar .actions .yes')).toBeTruthy();
 
       await answer(false);
       await ask;

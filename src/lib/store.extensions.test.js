@@ -47,7 +47,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(async () => '/tmp/theirs.ngintip'), save: vi.fn() }));
 
-const { store, extensionOrigin } = await import('./store.svelte.js');
+const { store, extensionCameWithProject, extensionOrigin } = await import('./store.svelte.js');
 
 /** Answer the open confirm dialog the way the operator would. */
 const answer = (ok) => {
@@ -85,6 +85,14 @@ describe('extensionOrigin', () => {
     expect(extensionOrigin(undefined)).toMatch(/no file on this machine/);
     expect(extensionOrigin({ path: '   ' })).toMatch(/no file on this machine/);
   });
+
+  it('agrees with the flag the prompt colours the row by', () => {
+    // The sentence and the chip are two readings of one fact, written in two places.
+    // They are allowed to differ in wording and not in which extensions they cover.
+    for (const ext of [undefined, { path: '' }, { path: '   ' }, { path: '/home/me/x.py', missing: true }, { path: '/home/me/x.py' }, { path: '/home/me/x.py', missing: false }]) {
+      expect(extensionCameWithProject(ext)).toBe(/inside the project/.test(extensionOrigin(ext)));
+    }
+  });
 });
 
 describe('opening a project that carries extensions', () => {
@@ -95,10 +103,33 @@ describe('opening a project that carries extensions', () => {
     expect(d.title).toBe('Run the 2 extensions this project carries?');
     expect(d.items.map((i) => i.label)).toEqual(['sign.py', 'beacon.py']);
     expect(d.items[1].note).toMatch(/no file on this machine/);
+    // The sheet layout rather than the plain alert, and each row flagged by where its
+    // code is, so the answer can be read off the shape of the dialog.
+    expect(d.kind).toBe('consent');
+    expect(d.items.map((i) => i.flag)).toEqual([true, true]);
+    expect(d.items[0].tag).toBe('in the project');
+    // Said next to the buttons, where it is read.
+    expect(d.foot).toMatch(/Nothing has been started yet/);
     // No is the safe answer, so it is the one the dialog defaults to (ConfirmDialog
     // focuses it, and Escape and a click outside both mean No).
     expect(d.no).toBe('No, leave off');
-    expect(d.danger).toBe(true);
+    // Amber, not the red of a delete: this fires on your own projects too, so the red
+    // belongs to the flagged rows below and not to the frame.
+    expect(d.danger).toBe(false);
+
+    answer(false);
+    await ask;
+  });
+
+  it('does not flag a script that really is on this machine', async () => {
+    // Your own imported script: the chip says so, and the row is not tinted. A prompt
+    // that marked every row as suspect would not be telling the operator anything.
+    store.extensions = { ...store.extensions, list: [{ ...HELD_LIST[0], name: 'mine.py', path: '/home/me/mine.py', missing: false }] };
+    const ask = store.askExtensionConsent();
+    const d = store.confirmDialog;
+
+    expect(d.title).toBe('Run the extension this project carries?');
+    expect(d.items[0]).toMatchObject({ label: 'mine.py', note: '/home/me/mine.py', tag: 'on this machine', flag: false });
 
     answer(false);
     await ask;

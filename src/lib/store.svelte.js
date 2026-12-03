@@ -42,6 +42,15 @@ export function extensionOrigin(ext) {
   return path;
 }
 
+/** True for exactly those two cases: the code only exists inside the project file.
+ *
+ *  `extensionOrigin` spells that out in a sentence; this is the same test as a flag, for
+ *  the chip and the tint that let the consent prompt be read at a glance rather than
+ *  line by line. The two must agree, which is pinned by a test. */
+export function extensionCameWithProject(ext) {
+  return !String(ext?.path ?? '').trim() || !!ext?.missing;
+}
+
 /** Serialize a surface set back to a scope string ("all" when every surface is on). */
 export function extScopeString(set) {
   const on = EXT_SURFACES.filter((x) => set.has(x));
@@ -494,7 +503,7 @@ class Store {
   hostOverrides = $state([]);
   notice = $state(null);
   // The open Yes/No warning (see confirm()); ConfirmDialog in App renders it.
-  confirmDialog = $state.raw(null); // { title, message, items, yes, no, danger, resolve }
+  confirmDialog = $state.raw(null); // { title, message, items, kind, eyebrow, foot, yes, no, danger, resolve }
   // The open New project dialog (see askNewProject()); NewProjectDialog in App renders it.
   newProjectDialog = $state.raw(null); // { dir, resolve }
   // True while a compressed .ngintipc project is being decompressed (shows overlay).
@@ -2058,11 +2067,15 @@ class Store {
 
   /** Ask before something destructive: shows the Yes/No warning dialog and resolves true
    *  only on an explicit "Yes" (No, Escape or a click outside resolve false). A newer ask
-   *  replaces one still open, declining it. */
-  confirm({ title, message = '', items = null, yes = 'Yes, delete', no = 'No', danger = true } = {}) {
+   *  replaces one still open, declining it.
+   *
+   *  `items`, `kind`, `eyebrow` and `foot` are for a prompt that has to show what the
+   *  answer applies to rather than only warn about it; ConfirmDialog documents each and
+   *  renders `kind: 'consent'` as a sheet instead of an alert. Every word lives here. */
+  confirm({ title, message = '', items = null, kind = null, eyebrow = '', foot = '', yes = 'Yes, delete', no = 'No', danger = true } = {}) {
     this.confirmDialog?.resolve(false);
     return new Promise((resolve) => {
-      this.confirmDialog = { title, message, items, yes, no, danger, resolve };
+      this.confirmDialog = { title, message, items, kind, eyebrow, foot, yes, no, danger, resolve };
     });
   }
 
@@ -3448,13 +3461,32 @@ class Store {
     if (!armed.length) return;
     const n = armed.length;
     const ok = await this.confirm({
+      // The sheet layout, not the plain alert: this is a decision about named code, so
+      // the names and where each one came from are the body of it, not a footnote.
+      kind: 'consent',
+      eyebrow: 'Runs with your permissions',
       title: n === 1 ? 'Run the extension this project carries?' : `Run the ${n} extensions this project carries?`,
       message:
-        'An extension can be harmful if it is not your own. They are Python, saved inside the project file, so one that came in a project somebody else made runs here with your permissions. Nothing has been started yet.',
-      items: armed.map((e) => ({ label: e.name, note: extensionOrigin(e) })),
+        'An extension can be harmful if it is not your own. They are Python, saved inside the project file, so one that came in a project somebody else made runs here with your permissions.',
+      items: armed.map((e) => {
+        const came = extensionCameWithProject(e);
+        return {
+          label: e.name,
+          note: extensionOrigin(e),
+          tag: came ? 'in the project' : 'on this machine',
+          flag: came,
+        };
+      }),
+      // Beside the buttons, because that is where it is read: the thing people want to
+      // know at the moment of answering is whether anything has happened yet.
+      foot: 'Nothing has been started yet. No is the default.',
       yes: n === 1 ? 'Yes, run it' : `Yes, run all ${n}`,
       no: 'No, leave off',
-      danger: true,
+      // Caution, not the red of a delete. Until a per-install allowlist lands this asks
+      // every time you open your own project, and a dialog that shouts about something
+      // that cost nothing is one people learn to click through. The red is spent on the
+      // rows whose code is not on this machine, which is the part that is not always true.
+      danger: false,
     });
     await this.#answerExtensionConsent(ok);
   }
