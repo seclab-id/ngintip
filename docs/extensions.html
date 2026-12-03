@@ -326,6 +326,37 @@ def decode_response(res, ctx=None):
   </li>
 </ul>
 
+<h2 id="consent">Extensions travel inside the project, and are asked about on open</h2>
+<p>
+  An extension is saved <strong>into the project file</strong>: a copy of its source goes with it, along with whether
+  it was ticked. That is deliberate, and it is what makes a project portable: hand the <code>.ngintip</code> to a
+  colleague and your decryption script works on their machine without them hunting for the file. It also means the
+  project file carries executable code, and a project you were sent is somebody else's code.
+</p>
+<p>
+  So opening a project does not start them. Once a project is chosen, if it carries extensions that are ticked, Ngintip
+  loads the list and asks, naming each one and where its code comes from. An extension can be harmful if it is not your
+  own, and that last part is how you tell: a script whose file is not on your machine ran from the copy inside the
+  project, which is how one arrives from somebody else.
+</p>
+<p>
+  The question is asked once a project is open, never over the startup chooser, and <strong>Continue</strong> counts:
+  the working copy it keeps is whatever was last opened, which may be the project somebody sent you.
+</p>
+<ul>
+  <li><strong>Yes</strong> starts them exactly as the project saved them.</li>
+  <li>
+    <strong>No</strong> unticks every one of them, so the Extensions pane shows the decision and you can read the
+    source and tick the ones you want. It is written into the project on the next save; until then the same file asks
+    again, which is the safe way round.
+  </li>
+</ul>
+<p>
+  <strong>No is the default.</strong> Escape, Enter and a click outside the dialog all mean no. The decision stays
+  reachable after the dialog has gone: while a set is held, the Extensions pane shows it with <strong>Allow</strong>
+  and <strong>Leave off</strong>, which is also why a row there can be ticked and not running.
+</p>
+
 <h2 id="running">Running and debugging</h2>
 <ul>
   <li><strong>Debug console.</strong> <code>print()</code> and <code>ctx.log()</code> both land there. Nothing you print can corrupt the protocol between the app and your script.</li>

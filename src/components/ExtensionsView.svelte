@@ -124,6 +124,23 @@
     </label>
   </header>
 
+  <!-- The project asks for extensions to run and nothing has been started. The modal on
+       open is one moment; this is the standing state, so the decision is still reachable
+       after the modal has gone and a ticked-but-not-running row is explained. -->
+  {#if ext.held}
+    <div class="held">
+      <div class="held-text">
+        <strong>Held: this project wants {ext.list.filter((e) => e.enabled).length === 1 ? 'an extension' : 'extensions'} to run.</strong>
+        Nothing has been started. An extension can be harmful if it is not your own, and they are saved inside the project
+        file, so read the source before allowing one that did not come from you.
+      </div>
+      <div class="held-actions">
+        <button class="btn sm" onclick={() => store.declineExtensionsHeld()}>Leave off</button>
+        <button class="btn sm warnbtn" onclick={() => store.approveExtensionsHeld()}>Allow</button>
+      </div>
+    </div>
+  {/if}
+
   <!-- Step 1: interpreter -->
   <section class="card">
     <h2><span class="step">1</span> Python interpreter</h2>
@@ -269,6 +286,38 @@
     height: 100%;
     overflow: auto;
     padding: 16px 18px;
+  }
+  .held {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--amber);
+    border-left: 3px solid var(--amber);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--amber) 12%, transparent);
+  }
+  .held-text {
+    min-width: 240px;
+    flex: 1;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-dim);
+  }
+  .held-text strong {
+    color: var(--text);
+  }
+  .held-actions {
+    display: flex;
+    gap: 8px;
+  }
+  .warnbtn {
+    border-color: var(--amber);
+    background: var(--amber);
+    color: #fff;
+    font-weight: 600;
   }
   .ext-head {
     display: flex;

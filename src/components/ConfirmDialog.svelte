@@ -1,6 +1,8 @@
 <script>
   // The app-wide Yes/No warning before anything destructive. Opened with
-  // `await store.confirm({ title, message, yes, no })`, which resolves true only on Yes.
+  // `await store.confirm({ title, message, items, yes, no })`, which resolves true only
+  // on Yes. `items` is optional: [{ label, note }] rendered as a list under the message,
+  // for a prompt that has to name what the answer applies to.
   // "No" starts focused, so a reflexive Enter, Escape or a click outside keeps the data.
   import { onMount } from 'svelte';
   import { store } from '../lib/store.svelte.js';
@@ -48,6 +50,16 @@
     <div class="text">
       <h2 id="confirm-title">{dialog.title}</h2>
       {#if dialog.message}<p id="confirm-message">{dialog.message}</p>{/if}
+      <!-- Optional: the things the answer applies to, named one per row. A consent
+           prompt has to show WHAT is being consented to, and a comma list inside the
+           message is not readable past two items. -->
+      {#if dialog.items?.length}
+        <ul class="items">
+          {#each dialog.items as item}
+            <li><span class="label">{item.label}</span>{#if item.note}<span class="note">{item.note}</span>{/if}</li>
+          {/each}
+        </ul>
+      {/if}
     </div>
     <div class="actions">
       <button class="btn no" bind:this={noBtn} onclick={() => store.answerConfirm(false)}>{dialog.no}</button>
@@ -113,6 +125,38 @@
     color: var(--text-dim);
     font-size: 12.5px;
     line-height: 1.5;
+  }
+  .items {
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 160px;
+    overflow: auto;
+  }
+  .items li {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 5px 8px;
+    border: 1px solid var(--border);
+    border-left: 2px solid var(--tone);
+    border-radius: 4px;
+    background: var(--bg);
+    min-width: 0;
+  }
+  .items .label {
+    font: 600 12px var(--mono);
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  .items .note {
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
   }
   .actions {
     grid-column: 1 / -1;

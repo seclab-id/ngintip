@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Mounts the whole UI against a fake backend and drives every view, to catch
 // runtime errors that `vite build` can't see. Not a substitute for trying the app.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { repeaterPref, variantPref } from './lib/viewprefs.svelte.js';
 
@@ -36,6 +36,9 @@ let mockListeners = [{ id: 'default', host: '0.0.0.0', port: 8080, enabled: true
 // What `browser_running` reports. Off by default so the launched-browser poll settles to
 // "closed" and no test inherits an open window from another.
 let mockBrowserRunning = false;
+// What `extensions_status` reports. `held` means the open project carries scripts that
+// are ticked and have NOT been started, which is what the consent prompt asks about.
+let mockExtStatus = { enabled: false, held: false, python: 'python3', venv: '/tmp/demo_venv_extension', venvReady: false, extensions: [] };
 // Fake Organizer: the backend owns it (src-tauri/src/organizer.rs); same ops and rules.
 const org = { rev: 0, collections: [], activeId: null };
 let orgSeq = 0;
@@ -246,7 +249,17 @@ const backend = {
   ca_info: () => ({ path: '/tmp/ca.pem', pem: '-----BEGIN CERTIFICATE-----' }),
   usage_stats: () => ({ memBytes: 134217728, totalMemBytes: 17179869184, cpuPercent: 12.5, cpuCount: 8, uptimeSecs: 3725 }),
   crash_info: () => ({ dir: '/tmp/ngintip/crashes', count: 0, latest: null }),
-  extensions_status: () => ({ enabled: false, python: 'python3', venv: '/tmp/demo_venv_extension', venvReady: false, extensions: [] }),
+  extensions_status: () => ({ ...mockExtStatus }),
+  // The operator's answer to the consent prompt (see `load_extensions_into`): allow the
+  // held set, or untick every one of them.
+  approve_extensions: () => {
+    mockExtStatus = { ...mockExtStatus, held: false, extensions: mockExtStatus.extensions.map((e) => ({ ...e, running: e.enabled })) };
+    return { ...mockExtStatus };
+  },
+  decline_extensions: () => {
+    mockExtStatus = { ...mockExtStatus, held: false, extensions: mockExtStatus.extensions.map((e) => ({ ...e, enabled: false, running: false })) };
+    return { ...mockExtStatus };
+  },
   detect_python: () => 'python3',
   set_python_path: ({ path }) => ({ enabled: false, python: path || 'python3', venv: '/tmp/demo_venv_extension', venvReady: false, extensions: [] }),
   set_extensions: ({ extensions }) => ({ enabled: false, python: 'python3', venv: '/tmp/demo_venv_extension', venvReady: false, extensions: (extensions || []).map((e) => ({ ...e, running: false, error: null })) }),
@@ -2358,6 +2371,122 @@ describe('UI smoke test', () => {
     expect(text()).toContain('Memory (this app)');
     expect(text()).toContain('128 MB'); // 134217728 bytes formatted
     expect(text()).toContain('Crash dumps');
+  });
+
+  // An extension travels inside the project file, its source and its ticked flag
+  // together, so opening a project somebody sent you used to run their Python with no
+  // prompt. The backend now loads the set HELD and the UI asks.
+  describe('a project that carries extensions set to run', () => {
+    const HELD = {
+      enabled: true,
+      held: true,
+      python: 'python3',
+      venv: '/tmp/demo_venv_extension',
+      venvReady: false,
+      extensions: [
+        { id: 'a', name: 'sign.py', path: '/Users/someone-else/sign.py', enabled: true, scope: 'all', running: false, error: null, requirements: [], missing: true },
+        { id: 'b', name: 'beacon.py', path: '', enabled: true, scope: 'all', running: false, error: null, requirements: [], missing: false },
+        { id: 'c', name: 'off.py', path: '/tmp/off.py', enabled: false, scope: 'all', running: false, error: null, requirements: [], missing: false },
+      ],
+    };
+    let savedStatus;
+    let savedExt;
+    let savedView;
+
+    beforeEach(async () => {
+      savedStatus = mockExtStatus;
+      savedExt = { ...store.extensions };
+      savedView = store.view;
+      mockExtStatus = structuredClone(HELD);
+      // What the backend reports after the project was opened: loaded, nothing running.
+      store.extensions = { ...store.extensions, enabled: true, held: true, list: structuredClone(HELD.extensions) };
+      store.view = 'history';
+      await settle();
+    });
+    afterEach(async () => {
+      mockExtStatus = savedStatus;
+      store.extensions = savedExt;
+      store.view = savedView;
+      store.notice = null;
+      await settle();
+    });
+
+    it('asks before running anything, naming each script and where its code comes from', async () => {
+      const ask = store.askExtensionConsent();
+      await settle();
+
+      const d = dialog();
+      expect(d).toBeTruthy();
+      expect(d.textContent).toContain('Run the 2 extensions this project carries?');
+      expect(d.textContent).toContain('Nothing has been started yet');
+      // The two ticked ones, not the unticked one.
+      const items = [...d.querySelectorAll('.items li')].map((li) => li.textContent);
+      expect(items).toHaveLength(2);
+      expect(items[0]).toContain('sign.py');
+      expect(items[1]).toContain('beacon.py');
+      // The trust signal: neither has a file on this machine, so both ran from the copy
+      // embedded in the project.
+      expect(items[0]).toContain('/Users/someone-else/sign.py');
+      expect(items[0]).toContain('gone; it runs from the copy inside the project');
+      expect(items[1]).toContain('no file on this machine');
+
+      await answer(false);
+      await ask;
+    });
+
+    it('No unticks every one of them and starts nothing', async () => {
+      const ask = store.askExtensionConsent();
+      await settle();
+      await answer(false);
+      await ask;
+
+      expect(calls).toContain('decline_extensions');
+      expect(calls).not.toContain('approve_extensions');
+      expect(store.extensions.held).toBe(false);
+      expect(store.extensions.list.every((e) => !e.enabled && !e.running)).toBe(true);
+      expect(store.notice.text).toMatch(/Left off and unticked/);
+    });
+
+    it('Yes starts them as the project saved them', async () => {
+      const ask = store.askExtensionConsent();
+      await settle();
+      await answer(true);
+      await ask;
+
+      expect(calls).toContain('approve_extensions');
+      expect(store.extensions.held).toBe(false);
+      expect(store.extensions.list.filter((e) => e.running).map((e) => e.name)).toEqual(['sign.py', 'beacon.py']);
+      expect(store.notice.text).toMatch(/Started 2 extensions/);
+    });
+
+    it('stays quiet when the project has nothing that would run', async () => {
+      for (const quiet of [
+        { ...HELD, held: false }, // the engine is on but consent was already given
+        { ...HELD, held: true, extensions: HELD.extensions.map((e) => ({ ...e, enabled: false })) },
+      ]) {
+        store.extensions = { ...store.extensions, held: quiet.held, list: structuredClone(quiet.extensions) };
+        await store.askExtensionConsent();
+        await settle();
+        expect(dialog()).toBeNull();
+      }
+    });
+
+    it('keeps the decision reachable from the Extensions pane after the prompt is gone', async () => {
+      store.view = 'extensions';
+      await settle();
+      // A row can be ticked and not running, which only makes sense with this banner.
+      expect(text()).toContain('this project wants extensions to run');
+      // Short enough not to straddle the source line breaks that textContent keeps.
+      expect(text()).toContain('read the source before allowing one that');
+      expect(text()).toContain('can be harmful if it is not your own');
+
+      await click(buttonWith('Allow'));
+
+      expect(calls).toContain('approve_extensions');
+      expect(store.extensions.held).toBe(false);
+      await settle();
+      expect(text()).not.toContain('this project wants extensions to run');
+    });
   });
 
   it('extensions view: interpreter, scripts + scope + test, venv packages (item 5)', async () => {

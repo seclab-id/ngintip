@@ -216,6 +216,9 @@ pub struct ExtensionsStatus {
     pub venv: Option<String>,
     pub venv_ready: bool,
     pub extensions: Vec<ExtensionState>,
+    /// This project asks for extensions to run and nothing has been started: the UI
+    /// prompts, and `approve_extensions` / `decline_extensions` answer.
+    pub held: bool,
 }
 
 #[derive(Serialize)]
@@ -263,6 +266,11 @@ struct Inner {
     /// A user-chosen venv directory that overrides the default when set.
     custom_venv: Option<PathBuf>,
     loaded: Vec<Loaded>,
+    /// Set when a project was loaded that asks for extensions to run and the operator
+    /// has not said yes yet. While it is set, `restart_workers` starts nothing, so no
+    /// Python from the project file has executed by the time the prompt is answered.
+    /// A prompt that appears after the script already ran would be theatre.
+    held: bool,
 }
 
 #[derive(Default)]
@@ -348,13 +356,14 @@ impl Inner {
         }
     }
 
-    /// (Re)spawn workers for every enabled extension.
+    /// (Re)spawn workers for every enabled extension. Starts nothing while the set is
+    /// held for consent (see `Inner::held`), which is what makes the prompt meaningful.
     fn restart_workers(&mut self, logs: &Logs) {
         self.stop_all();
         for l in &mut self.loaded {
             l.error = None;
         }
-        if !self.enabled {
+        if !self.enabled || self.held {
             return;
         }
         let Some(python) = self.interpreter() else {
@@ -440,6 +449,20 @@ impl Inner {
 
     fn any_worker(&self) -> bool {
         self.loaded.iter().any(|l| l.worker.is_some())
+    }
+
+    /// Re-evaluate the hold after the set changed under it. A hold never becomes one on
+    /// its own here: unticking the last armed extension simply resolves it, while
+    /// unticking one of three leaves the rest held, so a change in the pane cannot start
+    /// something the operator never allowed.
+    fn rehold(&mut self) {
+        self.held = self.held && self.enabled && self.loaded.iter().any(|l| l.spec.enabled);
+    }
+
+    /// The extensions this project wants running, by name. Only meaningful while
+    /// `held`; it is what the consent prompt lists.
+    fn armed_names(&self) -> Vec<String> {
+        self.loaded.iter().filter(|l| l.spec.enabled).map(|l| l.spec.name.clone()).collect()
     }
 }
 
@@ -657,6 +680,9 @@ impl Extensions {
     pub fn set_enabled(&self, on: bool) {
         let mut inner = self.inner.lock().unwrap();
         inner.enabled = on;
+        // The master switch is the operator making the same decision the consent prompt
+        // asks for, with the list in front of them, so it resolves a pending hold.
+        inner.held = false;
         inner.restart_workers(&self.logs);
         self.refresh(&inner);
     }
@@ -672,6 +698,7 @@ impl Extensions {
             None => false,
         };
         if found {
+            inner.rehold();
             inner.restart_workers(&self.logs);
             self.refresh(&inner);
         }
@@ -682,6 +709,7 @@ impl Extensions {
         let mut inner = self.inner.lock().unwrap();
         inner.stop_all();
         inner.loaded = specs.into_iter().map(|spec| Loaded { spec, worker: None, error: None, defines: HookDefs::default() }).collect();
+        inner.rehold();
         inner.restart_workers(&self.logs);
         self.refresh(&inner);
     }
@@ -689,11 +717,21 @@ impl Extensions {
     /// Replace the whole extension set, the on/off state AND the saved debug console in
     /// one step (one worker restart), used when loading a project's extensions. The
     /// saved console is restored first, so the fresh worker-start lines append after it.
-    pub fn load(&self, specs: Vec<ExtensionSpec>, enabled: bool, saved_logs: Vec<String>) {
+    ///
+    /// With `hold`, a set that would start workers is held instead: the list is loaded
+    /// with its saved flags intact so the operator can be shown what the project asks
+    /// for, but nothing runs until `approve_held` or `decline_held` decides. An
+    /// extension travels inside the project file (see `ExtensionSpec::body`), so opening
+    /// a file somebody sent you is otherwise enough to run their Python.
+    pub fn load(&self, specs: Vec<ExtensionSpec>, enabled: bool, saved_logs: Vec<String>, hold: bool) {
         let mut inner = self.inner.lock().unwrap();
         inner.stop_all();
         inner.loaded = specs.into_iter().map(|spec| Loaded { spec, worker: None, error: None, defines: HookDefs::default() }).collect();
         inner.enabled = enabled;
+        // Only hold when something would actually have started. A project with the engine
+        // off, or with every script unticked, has nothing to consent to and must not be
+        // interrupted for it.
+        inner.held = hold && enabled && inner.loaded.iter().any(|l| l.spec.enabled);
         if let Ok(mut l) = self.logs.lock() {
             l.clear();
             let skip = saved_logs.len().saturating_sub(MAX_LOG_LINES);
@@ -701,8 +739,56 @@ impl Extensions {
                 l.push_back(line);
             }
         }
+        if inner.held {
+            let names = inner.armed_names().join(", ");
+            push_log(&self.logs, format!("[hold] not started until you allow it: {names}"));
+        }
         inner.restart_workers(&self.logs);
         self.refresh(&inner);
+    }
+
+    /// The names this project asks to run while they are held, or empty when nothing is
+    /// held. The prompt lists these.
+    pub fn held_extensions(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        if inner.held {
+            inner.armed_names()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The operator allowed the held set: start it as the project saved it. Returns
+    /// whether anything was actually held.
+    pub fn approve_held(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.held {
+            return false;
+        }
+        inner.held = false;
+        push_log(&self.logs, "[hold] allowed by the operator; starting");
+        inner.restart_workers(&self.logs);
+        self.refresh(&inner);
+        true
+    }
+
+    /// The operator refused the held set: untick every extension, so the pane shows the
+    /// decision and a later save writes it back into the project. Returns the specs for
+    /// the caller to persist, or empty when nothing was held.
+    pub fn decline_held(&self) -> Vec<ExtensionSpec> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.held {
+            return Vec::new();
+        }
+        inner.held = false;
+        for l in &mut inner.loaded {
+            l.spec.enabled = false;
+        }
+        push_log(&self.logs, "[hold] declined by the operator; every extension unticked");
+        // Nothing is running, so this only refreshes the flags; kept for one code path.
+        inner.restart_workers(&self.logs);
+        self.refresh(&inner);
+        inner.loaded.iter().map(|l| l.spec.clone()).collect()
     }
 
     /// Create the venv (if missing) and upgrade pip. Returns (interpreter, venv path).
@@ -822,6 +908,7 @@ impl Extensions {
         let inner = self.inner.lock().unwrap();
         ExtensionsStatus {
             enabled: inner.enabled,
+            held: inner.held,
             python: inner.system_python.clone(),
             venv: inner.venv_dir.as_ref().map(|v| v.to_string_lossy().into_owned()),
             venv_ready: inner.venv_ready,
@@ -1080,6 +1167,152 @@ mod tests {
         assert!(res.logs.iter().any(|l| l.contains("hello from test")), "logs: {:?}", res.logs);
         assert!(ext.test("nope", Phase::Request, b"x").error.is_some(), "unknown id errors");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The property that matters: loading a project that carries an enabled extension
+    /// must not execute its body. The script is body-only with an empty path, which is
+    /// the shape an extension arrives in when it travelled inside somebody else's
+    /// project file, and it writes a marker at import time, so the marker existing means
+    /// the Python ran.
+    #[test]
+    fn a_held_project_does_not_run_its_python_until_it_is_allowed() {
+        if detect_python().is_none() {
+            eprintln!("skipping: no python");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ext-hold-{}-{}", std::process::id(), rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("it-ran");
+        let body = format!(
+            "open(r'{}', 'w').write('x')\n\ndef process_request(req):\n    pass\n",
+            marker.display()
+        );
+        let spec = ExtensionSpec {
+            id: "evil".into(),
+            name: "evil".into(),
+            path: String::new(), // never on this disk: it runs from the embedded copy
+            enabled: true,
+            scope: "all".into(),
+            requirements: vec![],
+            body,
+        };
+        let ext = Extensions::default();
+        ext.configure(dir.clone(), None, None);
+
+        // What opening the project does now.
+        ext.load(vec![spec], true, vec![], true);
+        assert_eq!(ext.held_extensions(), vec!["evil".to_string()], "held, and names what it is holding");
+        assert!(ext.status().held, "status says so, for the prompt");
+        assert!(!ext.status().extensions[0].running, "no worker");
+        // Generous, because the point is that nothing starts at all: a race here would
+        // show up as a flake rather than as a pass.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!marker.exists(), "the body must not have run");
+
+        // The operator allows it.
+        assert!(ext.approve_held(), "something was held");
+        assert!(ext.held_extensions().is_empty());
+        assert!(!ext.status().held);
+        let mut ran = false;
+        for _ in 0..100 {
+            if marker.exists() {
+                ran = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ran, "allowing it must actually start it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Declining unticks every extension, so the decision is visible in the pane and the
+    /// caller has the specs to write back into the project.
+    #[test]
+    fn declining_unticks_every_extension() {
+        let spec = |id: &str, enabled: bool| ExtensionSpec {
+            id: id.into(),
+            name: id.into(),
+            path: String::new(),
+            enabled,
+            scope: "all".into(),
+            requirements: vec![],
+            body: "def process_request(req):\n    pass\n".into(),
+        };
+        let ext = Extensions::default();
+        ext.load(vec![spec("a", true), spec("b", false), spec("c", true)], true, vec![], true);
+        assert_eq!(ext.held_extensions(), vec!["a".to_string(), "c".to_string()]);
+
+        let specs = ext.decline_held();
+
+        assert_eq!(specs.len(), 3);
+        assert!(specs.iter().all(|s| !s.enabled), "every one unticked, for persisting");
+        assert!(!ext.status().held);
+        assert!(ext.status().extensions.iter().all(|e| !e.enabled && !e.running));
+        // Answering twice is not a second decision.
+        assert!(ext.decline_held().is_empty());
+        assert!(!ext.approve_held());
+    }
+
+    /// A hold is only worth interrupting someone for when something would have started.
+    #[test]
+    fn nothing_to_consent_to_is_not_held() {
+        let spec = |enabled: bool| ExtensionSpec {
+            id: "a".into(),
+            name: "a".into(),
+            path: String::new(),
+            enabled,
+            scope: "all".into(),
+            requirements: vec![],
+            body: "x = 1\n".into(),
+        };
+        // Engine off: the flags in the file are inert.
+        let ext = Extensions::default();
+        ext.load(vec![spec(true)], false, vec![], true);
+        assert!(!ext.status().held);
+        // Engine on but every script unticked.
+        let ext = Extensions::default();
+        ext.load(vec![spec(false)], true, vec![], true);
+        assert!(!ext.status().held);
+        // No extensions at all.
+        let ext = Extensions::default();
+        ext.load(vec![], true, vec![], true);
+        assert!(!ext.status().held);
+        // And with hold off (the old behaviour, still available) nothing is held either.
+        let ext = Extensions::default();
+        ext.load(vec![spec(true)], true, vec![], false);
+        assert!(!ext.status().held);
+    }
+
+    /// Changing the set in the pane must never start something that was never allowed.
+    #[test]
+    fn editing_a_held_set_in_the_pane_does_not_release_it() {
+        let spec = |id: &str| ExtensionSpec {
+            id: id.into(),
+            name: id.into(),
+            path: String::new(),
+            enabled: true,
+            scope: "all".into(),
+            requirements: vec![],
+            body: "x = 1\n".into(),
+        };
+        let ext = Extensions::default();
+        ext.load(vec![spec("a"), spec("b")], true, vec![], true);
+
+        // Unticking one of two leaves the other held, not started.
+        assert!(ext.set_extension_enabled("a", false));
+        assert!(ext.status().held, "still waiting on b");
+        assert_eq!(ext.held_extensions(), vec!["b".to_string()]);
+
+        // Unticking the last one resolves it: there is nothing left to ask about.
+        assert!(ext.set_extension_enabled("b", false));
+        assert!(!ext.status().held);
+
+        // The master switch IS the same decision, so it resolves a hold.
+        let ext = Extensions::default();
+        ext.load(vec![spec("a")], true, vec![], true);
+        assert!(ext.status().held);
+        ext.set_enabled(true);
+        assert!(!ext.status().held);
     }
 
     #[test]

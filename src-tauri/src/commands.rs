@@ -1726,6 +1726,12 @@ fn stored_extensions(ctx: &proxy::Ctx) -> Vec<ExtensionSpec> {
 
 /// Load the current project's extensions (list + on/off) into the running manager.
 /// Called on startup and on every project open/blank so the set is per-project.
+///
+/// Nothing is started. An extension travels inside the project file, body and enabled
+/// flag together (see `ExtensionSpec::body`), so honouring that flag on open would mean
+/// a file somebody sent you runs their Python on your machine with no prompt and no
+/// second click. The set is loaded HELD: the UI asks, and `approve_extensions` or
+/// `decline_extensions` answers.
 pub fn load_extensions_into(ctx: &proxy::Ctx) {
     let specs = stored_extensions(ctx);
     let enabled = ctx
@@ -1742,7 +1748,31 @@ pub fn load_extensions_into(ctx: &proxy::Ctx) {
         .flatten()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    ctx.extensions.load(specs, enabled, logs);
+    ctx.extensions.load(specs, enabled, logs, true);
+}
+
+/// Allow the extensions this project asked for: start them as saved.
+#[tauri::command]
+pub fn approve_extensions(state: State<AppState>) -> crate::extensions::ExtensionsStatus {
+    state.ctx.extensions.approve_held();
+    state.ctx.extensions.status()
+}
+
+/// Refuse them: untick every extension and write that back into the project, so the
+/// decision survives a reopen rather than being asked again on the same file.
+#[tauri::command]
+pub fn decline_extensions(state: State<AppState>) -> crate::extensions::ExtensionsStatus {
+    let specs = state.ctx.extensions.decline_held();
+    if !specs.is_empty() {
+        // Straight to the setting rather than through `persist_extensions`: that refreshes
+        // each body from its live file, and the only thing being changed here is a flag.
+        // The stored list is the one being rewritten, so the bodies are carried over as
+        // they are.
+        if let Ok(v) = serde_json::to_value(&specs) {
+            let _ = state.ctx.store.put_setting(EXTENSIONS_KEY, &v);
+        }
+    }
+    state.ctx.extensions.status()
 }
 
 /// Persist the extension list into the project and apply it. Each spec's embedded

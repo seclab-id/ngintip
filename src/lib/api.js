@@ -120,6 +120,9 @@ export const detectPython = () => invoke('detect_python');
 export const setPythonPath = (path) => invoke('set_python_path', { path });
 export const setExtensions = (extensions) => invoke('set_extensions', { extensions });
 export const setExtensionsEnabled = (enabled) => invoke('set_extensions_enabled', { enabled });
+// A project's extensions are loaded but held; these answer the consent prompt.
+export const approveExtensions = () => invoke('approve_extensions');
+export const declineExtensions = () => invoke('decline_extensions');
 export const setupExtensionVenv = () => invoke('setup_extension_venv');
 export const setExtensionVenvPath = (path) => invoke('set_extension_venv_path', { path });
 export const installExtensionPackage = (packages) => invoke('install_extension_package', { packages });

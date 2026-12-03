@@ -29,6 +29,19 @@ export function extScopeSet(scope) {
   if (s === '' || s === 'all' || s === 'both') return new Set(EXT_SURFACES);
   return new Set(s.split(/[\s,|+]+/).filter(Boolean));
 }
+/** Where an extension's code actually comes from, for the consent prompt.
+ *
+ *  The two cases worth naming are the ones with no file on this machine: those run from
+ *  the copy embedded in the project (`ExtensionSpec.body`), which is exactly how an
+ *  extension arrives inside a project somebody else made. A path under your own home is
+ *  a script you imported yourself. */
+export function extensionOrigin(ext) {
+  const path = String(ext?.path ?? '').trim();
+  if (!path) return 'no file on this machine; it runs from the copy inside the project';
+  if (ext?.missing) return `${path} (gone; it runs from the copy inside the project)`;
+  return path;
+}
+
 /** Serialize a surface set back to a scope string ("all" when every surface is on). */
 export function extScopeString(set) {
   const on = EXT_SURFACES.filter((x) => set.has(x));
@@ -481,7 +494,7 @@ class Store {
   hostOverrides = $state([]);
   notice = $state(null);
   // The open Yes/No warning (see confirm()); ConfirmDialog in App renders it.
-  confirmDialog = $state.raw(null); // { title, message, yes, no, danger, resolve }
+  confirmDialog = $state.raw(null); // { title, message, items, yes, no, danger, resolve }
   // The open New project dialog (see askNewProject()); NewProjectDialog in App renders it.
   newProjectDialog = $state.raw(null); // { dir, resolve }
   // True while a compressed .ngintipc project is being decompressed (shows overlay).
@@ -510,7 +523,9 @@ class Store {
   // Default: on, every hour (3600s). Saved into the project, so each project keeps its own.
   autoSave = $state({ enabled: true, interval: 3600 });
   // Python extensions: engine on/off, interpreter, venv, loaded scripts, setup log.
-  extensions = $state({ enabled: false, python: '', venv: '', venvReady: false, list: [], busy: false, log: '' });
+  // `held` means the open project asks for extensions to run and NOTHING has been
+  // started: see askExtensionConsent().
+  extensions = $state({ enabled: false, held: false, python: '', venv: '', venvReady: false, list: [], busy: false, log: '' });
 
   // Organizer (per project): named collections of saved requests (from History /
   // Repeater / Intruder) plus freeform notes. `viewId` is the collection on screen;
@@ -791,6 +806,11 @@ class Store {
         this.listeners = await api.listListeners().catch(() => []);
       }
 
+      // NOT where the extension consent prompt goes. The project chooser still owns the
+      // screen at this point, and asking which of a project's scripts may run before the
+      // operator has even picked a project is a question about nothing. Every way out of
+      // the chooser asks instead: chooseContinue, blankProject and #switchProject.
+
       // Passive scan does NOT start by itself. It reads the body of every captured
       // flow, which on a real engagement is thousands of round trips to the backend
       // and a regex pass over each one, and it decides what the sidebar badge claims.
@@ -1040,8 +1060,15 @@ class Store {
     if (path) await this.#switchProject(path);
   }
 
-  chooseContinue() {
+  /** The chooser's "Continue" button: keep the working copy the last session left.
+   *
+   *  That working copy is whatever was last opened, so it can be the project somebody
+   *  sent you, and continuing it is a project being chosen like any other. The chooser is
+   *  dismissed first, so the consent prompt is answered against the project screen rather
+   *  than on top of the chooser. */
+  async chooseContinue() {
     this.chooser = false;
+    await this.askExtensionConsent();
   }
 
   /**
@@ -1172,6 +1199,9 @@ class Store {
     this.logsUnread = 0;
     await this.#syncListeners();
     this.chooser = false;
+    // A blank project carries no extensions, so this is a no-op; kept so every path that
+    // loads a project's settings also answers for them.
+    await this.askExtensionConsent();
   }
 
   /** Swap the running listeners over to the project that was just opened or created.
@@ -1231,6 +1261,9 @@ class Store {
     } finally {
       this.decompressing = false;
     }
+    // After the overlay is down, so the dialog is not sitting on top of it. This is the
+    // path that matters: the project was chosen from disk, and it may be somebody else's.
+    await this.askExtensionConsent();
   }
 
   #onHeld(item) {
@@ -2026,10 +2059,10 @@ class Store {
   /** Ask before something destructive: shows the Yes/No warning dialog and resolves true
    *  only on an explicit "Yes" (No, Escape or a click outside resolve false). A newer ask
    *  replaces one still open, declining it. */
-  confirm({ title, message = '', yes = 'Yes, delete', no = 'No', danger = true } = {}) {
+  confirm({ title, message = '', items = null, yes = 'Yes, delete', no = 'No', danger = true } = {}) {
     this.confirmDialog?.resolve(false);
     return new Promise((resolve) => {
-      this.confirmDialog = { title, message, yes, no, danger, resolve };
+      this.confirmDialog = { title, message, items, yes, no, danger, resolve };
     });
   }
 
@@ -3323,6 +3356,7 @@ class Store {
     this.extensions = {
       ...this.extensions,
       enabled: !!s.enabled,
+      held: !!s.held,
       python: s.python ?? '',
       venv: s.venv ?? '',
       venvReady: !!s.venvReady,
@@ -3385,6 +3419,69 @@ class Store {
   }
   async setExtensionsEnabled(on) {
     this.#applyExtStatus(await api.setExtensionsEnabled(on));
+  }
+
+  /** Ask whether the open project's extensions may run, and apply the answer.
+   *
+   *  Nothing has been started by the time this is called: `load_extensions_into` loads a
+   *  project's extension set HELD. An extension travels inside the project file, its
+   *  source and its ticked flag together, so honouring that flag on open would mean that
+   *  opening a file somebody sent you runs their Python on this machine, with no prompt
+   *  and no second click. A prompt that appeared after the script had already run would
+   *  be theatre.
+   *
+   *  Yes starts them exactly as the project saved them. No unticks every one, which is
+   *  written into the working copy straight away and into the `.ngintip` on the next
+   *  save; until that save the same file asks again, which is the safe way round.
+   *
+   *  No is the default: Escape, Enter and a click outside all mean No (see
+   *  ConfirmDialog). */
+  async askExtensionConsent() {
+    // Never over the project chooser. Until a project has been picked, which of its
+    // scripts may run is a question about nothing, and the dialog lands on top of the
+    // screen the operator is trying to use; App.svelte holds the update dialog back for
+    // the same reason. Guarded here rather than at each caller, so a path added later
+    // cannot reintroduce it.
+    if (this.chooser) return;
+    if (!this.extensions.held) return;
+    const armed = this.extensions.list.filter((e) => e.enabled);
+    if (!armed.length) return;
+    const n = armed.length;
+    const ok = await this.confirm({
+      title: n === 1 ? 'Run the extension this project carries?' : `Run the ${n} extensions this project carries?`,
+      message:
+        'An extension can be harmful if it is not your own. They are Python, saved inside the project file, so one that came in a project somebody else made runs here with your permissions. Nothing has been started yet.',
+      items: armed.map((e) => ({ label: e.name, note: extensionOrigin(e) })),
+      yes: n === 1 ? 'Yes, run it' : `Yes, run all ${n}`,
+      no: 'No, leave off',
+      danger: true,
+    });
+    await this.#answerExtensionConsent(ok);
+  }
+
+  /** Apply a consent answer. Shared by the prompt on open and by the banner in the
+   *  Extensions pane, so the decision is reachable after the prompt has gone. */
+  async #answerExtensionConsent(ok) {
+    const armed = this.extensions.list.filter((e) => e.enabled);
+    const n = armed.length;
+    try {
+      this.#applyExtStatus(ok ? await api.approveExtensions() : await api.declineExtensions());
+    } catch (e) {
+      this.#notify(String(e), true);
+      return;
+    }
+    if (ok) this.#notify(n === 1 ? `Started ${armed[0].name}` : `Started ${n} extensions`);
+    else this.#notify(`Left off and unticked. Read ${n === 1 ? 'it' : 'them'} in Extensions, then tick to run.`);
+  }
+
+  /** The Extensions pane banner: allow the held set. */
+  approveExtensionsHeld() {
+    return this.#answerExtensionConsent(true);
+  }
+
+  /** The Extensions pane banner: refuse it, unticking every one. */
+  declineExtensionsHeld() {
+    return this.#answerExtensionConsent(false);
   }
   async setPythonPath(path) {
     this.#applyExtStatus(await api.setPythonPath(path ?? ''));

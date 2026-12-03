@@ -378,6 +378,8 @@ pub fn run() {
             commands::set_python_path,
             commands::set_extensions,
             commands::set_extensions_enabled,
+            commands::approve_extensions,
+            commands::decline_extensions,
             commands::setup_extension_venv,
             commands::set_extension_venv_path,
             commands::install_extension_package,
