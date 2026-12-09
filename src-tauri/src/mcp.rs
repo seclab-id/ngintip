@@ -4,8 +4,13 @@
 //! requests in the Organizer, and read the project Vault.
 //!
 //! Transport: MCP "Streamable HTTP". Clients POST JSON-RPC to the endpoint and
-//! get a JSON response; GET <docs_path> returns human/LLM docs. Bound to
-//! 127.0.0.1 only: the tools are powerful, so it's local-only by design.
+//! get a JSON response; GET <docs_path> returns human/LLM docs.
+//!
+//! Bound to 127.0.0.1, which is necessary and is NOT what makes it local. Loopback
+//! stops other machines; a page in a browser on this machine reaches a loopback port
+//! like any other address. What makes it local is `from_this_machine`, the guard every
+//! request passes through first. The tools are powerful enough that the difference
+//! matters: read that function before changing anything here.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -51,42 +56,155 @@ const RESP_PREVIEW: usize = 8 * 1024;
 
 pub async fn serve(listener: TcpListener, ctx: Arc<Ctx>, docs_path: String) {
     let docs_path = Arc::new(if docs_path.is_empty() { "/docs".to_string() } else { docs_path });
+    // One line in the log the first time a browser page is turned away, and none after
+    // it. The operator wants to know that it happened; a page that keeps trying must not
+    // be able to grow the project file a row at a time by doing so.
+    let warned = Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };
-        let (ctx, docs_path) = (ctx.clone(), docs_path.clone());
+        let (ctx, docs_path, warned) = (ctx.clone(), docs_path.clone(), warned.clone());
         tokio::spawn(async move {
             let service = service_fn(move |req| {
-                let (ctx, docs_path) = (ctx.clone(), docs_path.clone());
-                async move { Ok::<_, Infallible>(handle(req, ctx, docs_path).await) }
+                let (ctx, docs_path, warned) = (ctx.clone(), docs_path.clone(), warned.clone());
+                async move { Ok::<_, Infallible>(handle(req, ctx, docs_path, warned).await) }
             });
             let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
         });
     }
 }
 
-fn cors(mut res: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+/// Whether a request may be served at all, or came from a page on somebody else's site.
+///
+/// These tools read every captured request and response, return the Vault in full, and
+/// send traffic from the operator's machine, so the transport has one rule: answer the
+/// local agent and nothing else. **Binding to 127.0.0.1 does not say that.** Loopback
+/// stops other machines and does nothing about a browser tab on this one, where a page on
+/// any site can `fetch` a loopback port. The MCP Streamable HTTP spec requires Origin
+/// validation for exactly this reason.
+///
+/// Two headers, each closing a different half, and neither can be set by a script:
+///
+/// - `Origin` is what the browser attaches to a cross-site request. Absent means the
+///   caller is not a browser, which is what every real MCP client is, so that passes.
+///   Present means it has to be loopback.
+/// - `Host` closes DNS rebinding, where a name the attacker controls is pointed at
+///   127.0.0.1 so that their page and this server share an origin and no `Origin` is sent
+///   at all. The browser still writes the name it dialled.
+///
+/// Deliberately not also checking `Content-Type`. The reason a page can skip the CORS
+/// preflight is that `text/plain` is safelisted, but a browser cannot send a cross-origin
+/// request without `Origin` either way, so a content type rule would add nothing here
+/// while refusing real clients that send none.
+fn from_this_machine(headers: &header::HeaderMap) -> bool {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        // A sandboxed iframe or a file:// page sends the literal "null", which is not a
+        // URL and not loopback; it falls through this and is refused.
+        let Some(rest) = origin
+            .to_str()
+            .ok()
+            .and_then(|o| o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")))
+        else {
+            return false;
+        };
+        if !is_loopback_authority(rest) {
+            return false;
+        }
+    }
+    match headers.get(header::HOST) {
+        Some(h) => h.to_str().map(is_loopback_authority).unwrap_or(false),
+        // HTTP/1.1 requires a Host, and a browser always sends one. Anything without it
+        // is not what this guard is about.
+        None => true,
+    }
+}
+
+/// The authority of an `Origin` or a `Host`: `127.0.0.1:8082`, `localhost`, `[::1]:8082`.
+///
+/// Parsed rather than matched against a list of prefixes, which is the trap here:
+/// `127.0.0.1.evil.example` and `localhost.evil.example` both start with a loopback name
+/// and are both somebody else's domain.
+fn is_loopback_authority(authority: &str) -> bool {
+    let a = authority.trim();
+    let host = if let Some(rest) = a.strip_prefix('[') {
+        // An IPv6 literal, with or without a port: [::1] or [::1]:8082.
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else if a.matches(':').count() > 1 {
+        // A bare IPv6 is not legal in either header, and cutting it at the last colon
+        // would mangle it into something that might parse. Take it whole and let the
+        // address parser decide.
+        a
+    } else {
+        a.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+/// CORS headers for a loopback caller, and none at all for anybody else.
+///
+/// The `Access-Control-Allow-Origin: *` this used to put on every response is the header
+/// that turned a reachable port into a readable one: it is the browser being told that
+/// any page may read the reply, not just send the request.
+fn with_cors(mut res: Response<Full<Bytes>>, origin: Option<&str>) -> Response<Full<Bytes>> {
+    let Some(origin) = origin.and_then(|o| o.parse().ok()) else { return res };
     let h = res.headers_mut();
-    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    // The answer depends on who asked, so it must not be cached as if it did not.
+    h.insert(header::VARY, header::ORIGIN.as_str().parse().unwrap());
     h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS".parse().unwrap());
     h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type, mcp-session-id".parse().unwrap());
     res
 }
 
 fn json_res(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
-    cors(
-        Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap_or_default())))
-            .unwrap(),
-    )
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap_or_default())))
+        .unwrap()
 }
 
 fn text_res(status: StatusCode, ctype: &str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    cors(Response::builder().status(status).header(header::CONTENT_TYPE, ctype).body(Full::new(body.into())).unwrap())
+    Response::builder().status(status).header(header::CONTENT_TYPE, ctype).body(Full::new(body.into())).unwrap()
 }
 
-async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>, docs_path: Arc<String>) -> Response<Full<Bytes>> {
+async fn handle(
+    req: Request<Incoming>,
+    ctx: Arc<Ctx>,
+    docs_path: Arc<String>,
+    warned: Arc<std::sync::atomic::AtomicBool>,
+) -> Response<Full<Bytes>> {
+    if !from_this_machine(req.headers()) {
+        if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let who = req
+                .headers()
+                .get(header::ORIGIN)
+                .or_else(|| req.headers().get(header::HOST))
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.chars().take(120).collect::<String>())
+                .unwrap_or_else(|| "unknown".into());
+            ctx.log_info(
+                "mcp",
+                format!("refused a request from a browser page ({who}). This endpoint answers local MCP clients only. Further refusals are not logged."),
+            );
+        }
+        // No CORS headers on the way out either: a refusal the browser is allowed to read
+        // still tells the page this port is here and what it is.
+        return text_res(
+            StatusCode::FORBIDDEN,
+            "text/plain",
+            Bytes::from_static(b"Refused: this endpoint answers local MCP clients only, not pages in a browser.\n"),
+        );
+    }
+    // Only ever a loopback origin by this point, since the guard above let it through.
+    let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    with_cors(route(req, ctx, docs_path).await, origin.as_deref())
+}
+
+async fn route(req: Request<Incoming>, ctx: Arc<Ctx>, docs_path: Arc<String>) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -3206,6 +3324,125 @@ mod tests {
     /// cares about instead of matching how the serializer spaced it.
     fn jparse(s: &str) -> Value {
         serde_json::from_str(s).unwrap_or_else(|e| panic!("tool output is not JSON ({e}): {s}"))
+    }
+
+    fn hdrs(pairs: &[(&str, &str)]) -> header::HeaderMap {
+        let mut h = header::HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+        }
+        h
+    }
+
+    /// Speak raw HTTP at the server, because what is being tested is a decision made from
+    /// headers that a normal client would never let a test set. `Connection: close` so the
+    /// read ends when the server is done.
+    async fn raw(addr: std::net::SocketAddr, method: &str, host: &str, extra: &[(&str, &str)], body: Option<&str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut req = format!("{method} /mcp HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+        for (k, v) in extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        match body {
+            Some(b) => req.push_str(&format!("Content-Length: {}\r\n\r\n{b}", b.len())),
+            None => req.push_str("\r\n"),
+        }
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    const RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+    /// Bind an MCP server on an ephemeral loopback port and return where it is.
+    async fn mcp_server(ctx: Arc<Ctx>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, ctx, "/docs".to_string()));
+        addr
+    }
+
+    #[test]
+    fn a_request_carrying_somebody_elses_origin_is_not_from_this_machine() {
+        // A real MCP client is not a browser and sends no Origin at all.
+        assert!(from_this_machine(&hdrs(&[("host", "127.0.0.1:8082")])));
+        assert!(from_this_machine(&hdrs(&[("host", "localhost:8082"), ("origin", "http://localhost:3000")])));
+        assert!(from_this_machine(&hdrs(&[("host", "[::1]:8082"), ("origin", "http://[::1]:8082")])));
+
+        // Any page on any site, which is the whole finding.
+        assert!(!from_this_machine(&hdrs(&[("host", "127.0.0.1:8082"), ("origin", "https://evil.example")])));
+        // A sandboxed iframe or a file:// page sends the literal "null".
+        assert!(!from_this_machine(&hdrs(&[("host", "127.0.0.1:8082"), ("origin", "null")])));
+        // DNS rebinding: the page and the server share an origin, so no Origin is sent,
+        // and the only thing left carrying the attacker's name is Host.
+        assert!(!from_this_machine(&hdrs(&[("host", "evil.example:8082")])));
+    }
+
+    #[test]
+    fn a_loopback_authority_is_parsed_rather_than_prefix_matched() {
+        for ok in ["127.0.0.1", "127.0.0.1:8082", "localhost", "LOCALHOST:8082", "[::1]", "[::1]:8082", "127.9.9.9:1"] {
+            assert!(is_loopback_authority(ok), "{ok} is loopback");
+        }
+        // The trap: both of these begin with a loopback name and are somebody's domain.
+        for bad in ["127.0.0.1.evil.example", "localhost.evil.example", "evil.example", "0.0.0.0:8082", "10.0.0.1", ""] {
+            assert!(!is_loopback_authority(bad), "{bad} is not loopback");
+        }
+    }
+
+    /// The check written down in the audit note, run for real: the exact request a hostile
+    /// page makes, over a socket, against the server as it is actually wired up.
+    #[tokio::test]
+    async fn a_page_in_a_browser_cannot_drive_the_mcp_endpoint() {
+        let ctx = ctx();
+        let addr = mcp_server(ctx.clone()).await;
+        let here = format!("127.0.0.1:{}", addr.port());
+
+        // text/plain is the CORS-safelisted content type, which is how such a page skips
+        // the preflight entirely and posts JSON-RPC in one shot.
+        let evil = raw(addr, "POST", &here, &[("Origin", "https://evil.example"), ("Content-Type", "text/plain")], Some(RPC)).await;
+        assert!(evil.starts_with("HTTP/1.1 403"), "{evil}");
+        assert!(!evil.to_ascii_lowercase().contains("access-control-allow-origin"), "nothing it may read: {evil}");
+        assert!(!evil.contains("tools"), "and no tool list in the body either: {evil}");
+
+        // The preflight is refused too, so the wildcard cannot be collected there instead.
+        let pre = raw(addr, "OPTIONS", &here, &[("Origin", "https://evil.example")], None).await;
+        assert!(pre.starts_with("HTTP/1.1 403"), "{pre}");
+        assert!(!pre.to_ascii_lowercase().contains("access-control-allow-origin"), "{pre}");
+
+        // A real MCP client, which sends no Origin, is unaffected: this is the request
+        // the feature exists for and it still works.
+        let client = raw(addr, "POST", &here, &[("Content-Type", "application/json")], Some(RPC)).await;
+        assert!(client.starts_with("HTTP/1.1 200"), "{client}");
+        assert!(client.contains("history_search"), "the tool list came back: {client}");
+
+        // A local page is allowed, and gets its own origin echoed rather than a wildcard.
+        let mine = format!("http://127.0.0.1:{}", addr.port());
+        let local = raw(addr, "POST", &here, &[("Origin", &mine), ("Content-Type", "application/json")], Some(RPC)).await;
+        assert!(local.starts_with("HTTP/1.1 200"), "{local}");
+        let lower = local.to_ascii_lowercase();
+        assert!(lower.contains(&format!("access-control-allow-origin: {mine}")), "{local}");
+        assert!(!lower.contains("access-control-allow-origin: *"), "never a wildcard: {local}");
+    }
+
+    /// Rebinding does not announce itself with an Origin, so this is the half that a
+    /// check on Origin alone would miss.
+    #[tokio::test]
+    async fn a_name_pointed_at_loopback_is_refused_by_the_host_it_dialled() {
+        let ctx = ctx();
+        let addr = mcp_server(ctx.clone()).await;
+
+        let rebound = raw(addr, "POST", "evil.example", &[("Content-Type", "text/plain")], Some(RPC)).await;
+        assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
+
+        // The refusal is in the log once, and only once, so a page that keeps trying
+        // cannot grow the project file a row at a time.
+        for _ in 0..5 {
+            let _ = raw(addr, "POST", "evil.example", &[], Some(RPC)).await;
+        }
+        let refusals = ctx.logs().into_iter().filter(|l| l.message.contains("refused a request from a browser page")).count();
+        assert_eq!(refusals, 1, "logged once for the operator, not once per attempt");
     }
 
     fn rand_suffix() -> String {

@@ -90,6 +90,12 @@
 <p>
   Ngintip can expose the capture over MCP. The server binds 127.0.0.1 only, and it is off until you start it.
 </p>
+<p>
+  Binding to loopback keeps other machines out. It does not keep out a page in your own browser, which can
+  reach a loopback port like any other address, so the endpoint also refuses any request carrying a browser
+  <code>Origin</code> for a site that is not loopback, or a <code>Host</code> that is a name pointed at one.
+  A real MCP client is not a browser and sends neither, so nothing you connect with changes.
+</p>
 
 <h2 id="tools">What it exposes</h2>
 <table class="specs wide">
