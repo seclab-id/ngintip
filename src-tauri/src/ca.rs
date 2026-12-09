@@ -181,18 +181,55 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
     Ok(STANDARD.decode(body.trim())?)
 }
 
-/// Generate a fresh root CA and write it to disk (key at 0600 on Unix).
+/// Generate a fresh root CA and write it to disk. The key file is private (0600 on Unix)
+/// before any of the key is in it; see `create_private`.
 fn write_root(cert_path: &Path, key_path: &Path) -> Result<(Certificate, KeyPair, String)> {
+    use std::io::Write;
     let (cert, key) = generate_root()?;
     let pem = cert.pem();
+    // The certificate is the half meant to be copied around and installed in trust
+    // stores, so it is written the ordinary way.
     fs::write(cert_path, &pem)?;
-    fs::write(key_path, key.serialize_pem())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))?;
-    }
+    let mut f = create_private(key_path)?;
+    f.write_all(key.serialize_pem().as_bytes())?;
+    f.sync_all()?;
     Ok((cert, key, pem))
+}
+
+/// Create (or truncate) a file only this user can read, with the mode in place BEFORE a
+/// byte of the secret is written into it.
+///
+/// `fs::write` followed by `set_permissions` is the obvious way and it is wrong: between
+/// the two calls the root CA key sits at whatever the umask allows, usually 0644. That key
+/// is the one secret in this app that must never leak, because anyone holding it can mint
+/// certificates this machine trusts. The window needs a local process watching for it,
+/// which is why this was cheap rather than urgent, but there is no reason to leave it open.
+///
+/// Both halves are load bearing. `mode` applies only when the file is CREATED, which
+/// covers a first run; `set_permissions` on the open handle covers regeneration over a key
+/// file that already exists with a wider mode, and it runs before the write for the same
+/// reason the mode does.
+#[cfg(unix)]
+fn create_private(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(f)
+}
+
+/// Windows has no mode bits, and an explicit ACL needs a dependency this app does not
+/// carry. The key lives in the per-user application data directory, which inherits an ACL
+/// granting that user and administrators and nobody else, so it is not readable by every
+/// account on the machine the way an unguarded 0644 is on Unix. Written down here rather
+/// than left to be assumed from the `#[cfg(unix)]` above it.
+#[cfg(not(unix))]
+fn create_private(path: &Path) -> Result<fs::File> {
+    Ok(fs::File::create(path)?)
 }
 
 fn generate_root() -> Result<(Certificate, KeyPair)> {
@@ -237,6 +274,65 @@ mod tests {
         assert_eq!(first.pem(), again.pem());
         assert_eq!(first.der(), again.der());
         assert_eq!(first.der()[0], 0x30, "DER starts with a SEQUENCE");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The key file must be unreadable by other accounts from the moment it exists, not
+    /// from the moment the write finishes. Nothing is written through the handle here:
+    /// what is asserted is the state of the file before the secret would land in it.
+    /// Fails with a plain `File::create`, which under the usual 022 umask gives 0644.
+    #[cfg(unix)]
+    #[test]
+    fn the_ca_key_file_is_private_before_anything_is_written_into_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("intip-ca-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ca.key");
+        let f = create_private(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the key must not be readable by anyone else, even empty");
+        drop(f);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regeneration writes over a key file that is already there, and `mode` on the open
+    /// options applies only at creation, so a file left wide by an older build (or a
+    /// stray umask) would keep its mode. It is tightened and emptied first.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_wide_open_key_file_is_tightened_before_the_new_key_lands() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("intip-ca-tighten-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ca.key");
+        fs::write(&path, b"a key written by an older build").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let f = create_private(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0, "the old key is gone before the new one is written");
+        drop(f);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// And the whole way through: a CA generated the ordinary way leaves its key private.
+    #[cfg(unix)]
+    #[test]
+    fn a_generated_ca_leaves_its_key_unreadable_by_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("intip-ca-perm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ca = CertAuthority::load_or_create(&dir).unwrap();
+        let mode = fs::metadata(dir.join("ca.key")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "ca.key");
+        // The certificate is the half meant to be installed, and stays readable.
+        assert!(fs::metadata(dir.join("ca.pem")).unwrap().permissions().mode() & 0o044 != 0);
+        // Regenerating goes through the same path and must not widen it.
+        ca.regenerate().unwrap();
+        assert_eq!(fs::metadata(dir.join("ca.key")).unwrap().permissions().mode() & 0o777, 0o600, "after regenerate");
         let _ = fs::remove_dir_all(&dir);
     }
 

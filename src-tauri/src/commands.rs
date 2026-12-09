@@ -963,6 +963,27 @@ fn compress_file_to(src: &Path, dest: &Path) -> Result<(u64, u64), String> {
 /// Every format the old path accepted still works: current zstd, legacy gzip, and a plain
 /// SQLite file from before projects were compressed at all.
 fn decompress_file_to(src: &Path, dest: &Path) -> Result<u64, String> {
+    decompress_file_capped(src, dest, MAX_EXPANDED_BYTES)
+}
+
+/// How far a project document is allowed to expand.
+///
+/// Without a ceiling this function streams until the decoder stops, so a small crafted
+/// `.ngintip` expands until the disk fills. The operator opened the file themselves and
+/// nothing escapes the machine, which is why this is a low finding rather than an urgent
+/// one, but "until the disk fills" is not a bound.
+///
+/// 64 GB is about 25 times the largest project ever measured for `docs/performance.html`
+/// (2.4 GB), and the headroom is deliberate: the cost of a cap set too low is that
+/// somebody cannot open their own work, which is worse than the thing being prevented.
+/// A ratio against the compressed size would bound it tighter and is the wrong rule here,
+/// because a mostly empty SQLite file is legitimately thousands of times smaller
+/// compressed. The resource really being spent is free space rather than a number, and a
+/// check against the destination's own free space would be better still; that needs a
+/// dependency this app does not carry, so this is the simple version of it.
+const MAX_EXPANDED_BYTES: u64 = 64 << 30;
+
+fn decompress_file_capped(src: &Path, dest: &Path, limit: u64) -> Result<u64, String> {
     use std::io::{BufWriter, Write};
 
     let mut file = std::fs::File::open(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))?;
@@ -975,7 +996,8 @@ fn decompress_file_to(src: &Path, dest: &Path) -> Result<u64, String> {
         // A plain SQLite project (or anything else): copy it as-is. `fs::copy` rather
         // than a stream, because on APFS that is a copy-on-write clone instead of moving
         // the bytes, and it preserves the previous behaviour of writing the file through
-        // unchanged.
+        // unchanged. No ceiling here on purpose: an uncompressed file already occupies
+        // the space it would be copied into, so there is nothing to expand.
         return std::fs::copy(src, dest).map_err(|e| format!("Failed to open project: {e}"));
     };
     let version = head[magic.len()];
@@ -988,17 +1010,26 @@ fn decompress_file_to(src: &Path, dest: &Path) -> Result<u64, String> {
 
     let out = std::fs::File::create(dest).map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
     let mut out = BufWriter::with_capacity(1 << 20, out);
-    let written = match version {
+    let expanded = match version {
         PROJECT_VERSION => {
-            let mut dec = zstd::stream::read::Decoder::new(file).map_err(|e| format!("Failed to decompress: {e}"))?;
-            std::io::copy(&mut dec, &mut out).map_err(|e| format!("Failed to decompress: {e}"))?
+            zstd::stream::read::Decoder::new(file)
+                .map_err(|e| format!("Failed to decompress: {e}"))
+                .and_then(|dec| copy_capped(dec, &mut out, limit))
         }
-        PROJECT_VERSION_GZIP => {
-            // Projects saved by older versions use gzip.
-            let mut dec = flate2::read::GzDecoder::new(file);
-            std::io::copy(&mut dec, &mut out).map_err(|e| format!("Failed to decompress: {e}"))?
+        // Projects saved by older versions use gzip.
+        PROJECT_VERSION_GZIP => copy_capped(flate2::read::GzDecoder::new(file), &mut out, limit),
+        v => Err(format!("Unsupported .{} format version {v}", brand::PROJECT_EXT)),
+    };
+    let written = match expanded {
+        Ok(n) => n,
+        Err(e) => {
+            // Whatever was expanded before the failure is exactly the damage the ceiling
+            // exists to stop, so it does not get to stay on disk. Dropped first because
+            // Windows will not delete a file that is still open.
+            drop(out);
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
         }
-        v => return Err(format!("Unsupported .{} format version {v}", brand::PROJECT_EXT)),
     };
     // Both of these have to be checked: a BufWriter dropped unflushed swallows the error
     // and leaves a short file that SQLite would then be handed.
@@ -1008,6 +1039,27 @@ fn decompress_file_to(src: &Path, dest: &Path) -> Result<u64, String> {
         .sync_all()
         .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
     Ok(written)
+}
+
+/// `io::copy` with a ceiling on what may come out of the reader.
+///
+/// `take(limit + 1)` rather than `take(limit)`, so a file that expands to exactly the
+/// limit is read whole and accepted: `io::copy` ending at the limit cannot otherwise be
+/// told apart from a stream that had more to give. At most one byte past the ceiling ever
+/// reaches the writer.
+fn copy_capped(r: impl std::io::Read, out: &mut impl std::io::Write, limit: u64) -> Result<u64, String> {
+    let mut capped = r.take(limit.saturating_add(1));
+    let n = std::io::copy(&mut capped, out).map_err(|e| format!("Failed to decompress: {e}"))?;
+    if n > limit {
+        // Said as what it is rather than as a write error: nothing the operator can do to
+        // the file will help, and a project this app wrote never reaches here.
+        return Err(format!(
+            "This .{} file expands past {}, which no real project does. It is corrupt or crafted, and was not opened.",
+            brand::PROJECT_EXT,
+            human_size(limit as usize)
+        ));
+    }
+    Ok(n)
 }
 
 /// Fill `buf` from `r`, tolerating a file shorter than the header. Returns how much was read.
@@ -3556,6 +3608,91 @@ mod tests {
         for p in [&src, &doc, &out] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn a_document_that_expands_past_the_ceiling_is_refused_and_leaves_nothing_behind() {
+        // The shape of a decompression bomb, in miniature: 8 MiB of zeros is a few
+        // hundred bytes once compressed. The ceiling is a parameter of the inner
+        // function precisely so this test does not have to write 64 GB to prove the rule.
+        let raw = vec![0u8; 8 << 20];
+        let src = tmp("bomb-src");
+        let doc = tmp("bomb-doc");
+        let out = tmp("bomb-out");
+        std::fs::write(&src, &raw).unwrap();
+        let (_, packed) = compress_file_to(&src, &doc).unwrap();
+        assert!(packed < 64 * 1024, "the document is tiny and what it holds is not: {packed} bytes");
+
+        let err = decompress_file_capped(&doc, &out, 64 * 1024).unwrap_err();
+        assert!(err.contains("expands past"), "says what is wrong with the file: {err}");
+        assert!(!out.exists(), "the partial expansion is removed, not left filling the disk");
+
+        // The same document opens when the ceiling is above what it holds, so what was
+        // refused is the size and not the file.
+        assert_eq!(decompress_file_capped(&doc, &out, (16 << 20) as u64).unwrap() as usize, raw.len());
+
+        for p in [&src, &doc, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn a_document_that_expands_to_exactly_the_ceiling_still_opens() {
+        // The off-by-one that a cap of this kind invites: `take(limit)` would end the
+        // copy at the limit with bytes still unread and be indistinguishable from a
+        // stream that ran over.
+        let raw: Vec<u8> = b"SQLite format 3\0".iter().copied().cycle().take(4096).collect();
+        let src = tmp("edge-src");
+        let doc = tmp("edge-doc");
+        let out = tmp("edge-out");
+        std::fs::write(&src, &raw).unwrap();
+        compress_file_to(&src, &doc).unwrap();
+
+        assert_eq!(decompress_file_capped(&doc, &out, 4096).unwrap(), 4096, "exactly at the ceiling is fine");
+        assert_eq!(std::fs::read(&out).unwrap(), raw);
+        assert!(decompress_file_capped(&doc, &out, 4095).is_err(), "one byte over is not");
+
+        for p in [&src, &doc, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn the_ceiling_bounds_the_write_rather_than_noticing_after_it() {
+        use std::io::Read;
+        // The property that matters, and the one the file-level tests cannot see because
+        // they delete the evidence: the ceiling has to stop the copy, not count what it
+        // let through. A version that checked the total afterwards would write all 8 MiB
+        // of this to disk first, which for a real bomb is the disk filling exactly as
+        // before.
+        let mut sink: Vec<u8> = Vec::new();
+        let err = copy_capped(std::io::repeat(0u8).take(8 << 20), &mut sink, 4096).unwrap_err();
+        assert!(err.contains("expands past"), "{err}");
+        assert!(sink.len() <= 4097, "a 4096 byte ceiling let {} bytes through", sink.len());
+    }
+
+    #[test]
+    fn a_legacy_gzip_document_is_capped_too() {
+        use std::io::Write;
+        // gzip is the format that made decompression bombs famous, and it is still a
+        // format this app opens, so the ceiling cannot live on the zstd arm alone.
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(9));
+        enc.write_all(&vec![0u8; 4 << 20]).unwrap();
+        let gz = enc.finish().unwrap();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(brand::MAGIC);
+        legacy.push(PROJECT_VERSION_GZIP);
+        legacy.extend_from_slice(&gz);
+        let doc = tmp("gzbomb-doc");
+        let out = tmp("gzbomb-out");
+        std::fs::write(&doc, &legacy).unwrap();
+
+        let err = decompress_file_capped(&doc, &out, 32 * 1024).unwrap_err();
+        assert!(err.contains("expands past"), "{err}");
+        assert!(!out.exists());
+
+        let _ = std::fs::remove_file(&doc);
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
