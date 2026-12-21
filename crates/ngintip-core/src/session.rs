@@ -859,12 +859,35 @@ pub fn default_data_dir() -> Option<PathBuf> {
 /// closed. The expanded copy goes to the system temp directory and is removed on drop.
 pub struct ReadOnlyProject {
     pub store: store::Store,
-    temp: PathBuf,
+    /// Declared AFTER `store`, and that order is the fix rather than a detail. Fields
+    /// drop in declaration order, so the SQLite connection closes before this removes
+    /// the file. A `Drop` on the struct itself runs BEFORE any field is dropped, which
+    /// is what the first version did, and on Windows deleting a file that still has an
+    /// open handle fails: every `ngintip project info` left a full expanded copy of the
+    /// project in the temp directory, which for a 2 GB project is 2 GB per run. Unix
+    /// unlinks an open file happily, so the whole thing passed here and was caught by
+    /// the Windows CI job on the first push that ran it.
+    temp: TempCopy,
+}
+
+/// A path that stops existing when this goes out of scope.
+///
+/// Its own type so that the removal is ordered by the compiler instead of remembered,
+/// and so an early return from `open` cleans up without a branch saying so.
+struct TempCopy(PathBuf);
+
+impl Drop for TempCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 impl ReadOnlyProject {
     pub fn open(path: &Path) -> CmdResult<Self> {
-        let temp = std::env::temp_dir().join(format!(
+        // Built before anything can fail, so every `?` below removes the copy on the way
+        // out. The version that cleaned up in one match arm had to be right once per
+        // error path; this one cannot be wrong.
+        let temp = TempCopy(std::env::temp_dir().join(format!(
             "{}-read-{}-{}.{}",
             brand::ID,
             std::process::id(),
@@ -873,21 +896,10 @@ impl ReadOnlyProject {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0),
             brand::PROJECT_EXT,
-        ));
-        decompress_file_to(path, &temp)?;
-        match store::Store::open(&temp) {
-            Ok(store) => Ok(Self { store, temp }),
-            Err(e) => {
-                let _ = std::fs::remove_file(&temp);
-                Err(format!("Not a readable project: {e:#}"))
-            }
-        }
-    }
-}
-
-impl Drop for ReadOnlyProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.temp);
+        )));
+        decompress_file_to(path, &temp.0)?;
+        let store = store::Store::open(&temp.0).map_err(|e| format!("Not a readable project: {e:#}"))?;
+        Ok(Self { store, temp })
     }
 }
 
@@ -1654,7 +1666,7 @@ mod tests {
         {
             let ro = ReadOnlyProject::open(&doc).unwrap();
             assert_eq!(ro.store.get_setting("marker").unwrap(), Some(serde_json::json!("read me")));
-            temp_copy = ro.temp.clone();
+            temp_copy = ro.temp.0.clone();
             assert!(temp_copy.exists());
             assert!(
                 !temp_copy.starts_with(working_dir(&dir)),

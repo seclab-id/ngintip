@@ -120,7 +120,15 @@ mod tests {
                 if name == "private_file.rs" || ALLOWED.contains(&name.as_str()) {
                     continue;
                 }
-                let src = fs::read_to_string(&path).unwrap();
+                // Line endings normalised first. Without this the cut below is a
+                // no-op on any checkout that hands back CRLF, which is the default on
+                // Windows (`core.autocrlf=true`, and this repo has no .gitattributes):
+                // the pattern never matched, `production` became the whole file, and the
+                // rule fired on config.rs for a chmod inside its own tests. It failed
+                // loudly here, but the same miss could as easily have made the rule
+                // cover nothing and say so by passing. Found by the Windows CI job, and
+                // reproduced locally by converting config.rs to CRLF.
+                let src = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
                 // The test module, not the first `#[cfg(test)]` attribute.
                 let production = match src.find("\n#[cfg(test)]\nmod ") {
                     Some(i) => &src[..i],
