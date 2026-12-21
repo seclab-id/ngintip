@@ -360,4 +360,62 @@ mod tests {
             "src-tauri/Cargo.toml and [workspace.package] in the root Cargo.toml disagree",
         );
     }
+
+    /// Tauri's npm packages and its Rust crates must be on the same major/minor, and the
+    /// bundler refuses to start when they are not.
+    ///
+    /// This is here because the workspace split cost a release build. Moving the engine
+    /// out deleted `src-tauri/Cargo.lock`, the fresh resolve picked up `tauri` 2.13.1
+    /// where 0.5.0 had shipped 2.11.6, `package-lock.json` still pinned
+    /// `@tauri-apps/api` at 2.11.1, and all three bundle jobs died on the version check.
+    /// Nothing else sees it: `cargo test`, `cargo build` and `npm test` are all perfectly
+    /// happy with a mismatch, so the first thing that notices is a tag, and by then it
+    /// has already cost half an hour of CI and produced no draft.
+    ///
+    /// Major/minor rather than exact, because that is the rule Tauri actually enforces
+    /// and because an exact match would block a patch release on either side.
+    #[test]
+    fn the_tauri_crates_and_their_npm_packages_are_on_the_same_minor() {
+        // Read rather than pinned in a manifest: `=2.11.6` would also refuse 2.11.7.
+        let lock = include_str!("../../Cargo.lock");
+        let node = include_str!("../../package-lock.json");
+
+        // Cargo.lock holds `name = "x"` followed by `version = "y"`; good enough without
+        // pulling a TOML parser into the app's dev-dependencies for one test.
+        let crate_version = |want: &str| -> String {
+            let mut found = false;
+            for line in lock.lines() {
+                if let Some(rest) = line.strip_prefix("name = \"") {
+                    found = rest.trim_end_matches('"') == want;
+                } else if found {
+                    if let Some(rest) = line.strip_prefix("version = \"") {
+                        return rest.trim_end_matches('"').to_string();
+                    }
+                }
+            }
+            panic!("{want} is not in Cargo.lock");
+        };
+        let npm_version = |want: &str| -> String {
+            let v: serde_json::Value = serde_json::from_str(node).expect("package-lock.json is not JSON");
+            v["packages"][format!("node_modules/{want}")]["version"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{want} is not in package-lock.json"))
+                .to_string()
+        };
+        let minor = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
+
+        for (krate, package) in [("tauri", "@tauri-apps/api"), ("tauri-plugin-dialog", "@tauri-apps/plugin-dialog")] {
+            let (rust, js) = (crate_version(krate), npm_version(package));
+            assert_eq!(
+                minor(&rust),
+                minor(&js),
+                "{krate} is {rust} and {package} is {js}. `npm run tauri build` refuses this. \
+                 Either bring the npm side up (`npm i {package}@^{}`) or hold the crate down \
+                 (`cargo update -p {krate} --precise <version>`), and remember the rest of the \
+                 tauri family moves with it: pinning one at a time, in dependency order, is how \
+                 it actually goes.",
+                minor(&rust),
+            );
+        }
+    }
 }
