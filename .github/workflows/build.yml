@@ -135,9 +135,13 @@ jobs:
       # Zipped whether or not it was signed, because notarytool takes an archive and
       # never a bare executable. See scripts/notarize-release.sh for the rest of it,
       # including why no ticket is stapled to this one.
+      #
+      # No --keepParent: with it the archive held `cli/ngintip`, so unzipping left people
+      # with a folder to go into before they had a binary to move onto their PATH. 0.6.0
+      # shipped that way.
       - name: Package the CLI (macOS)
         if: runner.os == 'macOS'
-        run: ditto -c -k --keepParent cli/ngintip "dist-cli/ngintip-${CLI_VERSION}-macos-universal.zip"
+        run: ditto -c -k cli/ngintip "dist-cli/ngintip-cli-${CLI_VERSION}-macos-universal.zip"
 
       - name: Build the CLI (Linux, Windows)
         if: runner.os != 'macOS'
@@ -147,9 +151,9 @@ jobs:
           cargo build --release --locked -p ngintip-cli
           mkdir -p dist-cli
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp target/release/ngintip.exe "dist-cli/ngintip-${VERSION}-windows-x86_64.exe"
+            cp target/release/ngintip.exe "dist-cli/ngintip-cli-${VERSION}-windows-x86_64.exe"
           else
-            cp target/release/ngintip "dist-cli/ngintip-${VERSION}-linux-x86_64"
+            cp target/release/ngintip "dist-cli/ngintip-cli-${VERSION}-linux-x86_64"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -185,9 +189,16 @@ jobs:
           # `*.exe` already covers the Windows CLI as well as the installer. The macOS
           # CLI is matched by name rather than by `*.zip`, so that an updater archive
           # appearing here later does not silently become a release asset.
+          #
+          # The `ngintip-cli-` prefix is what tells the two apart on the release page.
+          # 0.6.0 shipped them as `ngintip-0.6.0-windows-x86_64.exe` next to
+          # `Ngintip_0.6.0_x64-setup.exe`: two .exe files differing by capitalisation and
+          # a separator, where one installs the app and the other is a terminal program
+          # that does nothing visible when double-clicked. They were renamed in place
+          # after release.
           find artifacts -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
             -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \
-            -o -name 'ngintip-*-macos-universal.zip' -o -name 'ngintip-*-linux-x86_64' \) \
+            -o -name 'ngintip-cli-*-macos-universal.zip' -o -name 'ngintip-cli-*-linux-x86_64' \) \
             -exec cp {} release/ \;
           cd release
           # Checksums over the files as published, so anyone can verify a download
