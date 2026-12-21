@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { contentType, formatMarkup, htmlBody, MAX_LINE, prettyBody, prettyJson, prettyJsonText, softWrapLong, splitMessage } from './message.js';
+import { contentType, formatMarkup, htmlBody, MAX_LINE, prettyBody, prettyJson, prettyJsonText, softWrapLong, splitMessage, stripTruncation } from './message.js';
 
 describe('splitMessage / contentType', () => {
   it('splits at the first blank line', () => {
@@ -181,6 +181,17 @@ describe('softWrapLong', () => {
     expect(out.replace(/\n/g, '')).toBe(line);
     for (const l of out.split('\n')) expect([...l].join('')).toBe(l); // no lone surrogates
   });
+
+  it('still moves forward when backing off the boundary would not leave room', () => {
+    // Backing off a surrogate boundary must never land back where the chunk started: it
+    // would push an empty chunk and loop on the same index for as long as the heap lasts.
+    // Found by fuzzing for the shape of the 0.5.0 note-preview freeze, not by a report.
+    // No caller can reach it (they all take MAX_LINE), which is why it is written as a
+    // condition that cannot be met rather than left to this test: removing the guard
+    // wedges the runner here instead of failing it, the same way a hang always does.
+    expect(softWrapLong('\ud83dxx', 1)).toBe('\ud83d\nx\nx');
+    expect(softWrapLong('a\ud83d\ude00b', 2)).not.toContain('\n\n');
+  });
 });
 
 describe('formatMarkup', () => {
@@ -321,6 +332,24 @@ describe('a body the backend cut at its view limit can still be read', () => {
     expect(prettyBody(`H\nContent-Type: application/javascript\n\n{a:1,b:"unclos${NOTE}`)).toBeNull();
   });
 
+  it('survives a cut body with more closers than openers', () => {
+    // `cut` lets text through that JSON.parse rejected, and the only other requirement is
+    // that it starts with `{` or `[`. So the re-indenter runs on text nobody validated,
+    // and one closer too many used to drive its indent below zero, where `'  '.repeat(-1)`
+    // throws RangeError. That lands in the `$derived` behind the message pane, with no
+    // boundary above it, so a reply from the TARGET took the pane down: no paste and no
+    // user mistake involved. Found by the sweep in scripts/text-fuzz.mjs.
+    const out = prettyBody(`H\nContent-Type: application/json\n\n{"a":1}}{"b":2}${NOTE}`);
+    expect(out).toContain('"a": 1');
+    expect(out).toContain('"b": 2'); // nothing dropped to make the structure work out
+    expect(out.endsWith(NOTE)).toBe(true);
+    // A stream of objects under a JSON content type is the realistic shape of this, and
+    // the depth it settles at is a presentation detail; not throwing is the assertion.
+    for (const body of ['}', ']', '}]', '{"a":1}]]]', '[1]]]{', '}{}}']) {
+      expect(() => prettyBody(`H\nContent-Type: application/json\n\n${body}${NOTE}`), body).not.toThrow();
+    }
+  });
+
   it('does not treat the note as broken JSON when the body is not cut at all', () => {
     expect(prettyBody('H\nContent-Type: application/json\n\n{"a":"not clos')).toBeNull();
   });
@@ -331,5 +360,48 @@ describe('a body the backend cut at its view limit can still be read', () => {
     // talking, so it is held aside and put back, never indented as if it were markup.
     const out = prettyBody(`H\nContent-Type: application/xml\n\n<r><a>1</a><b>2${NOTE}`);
     expect(out).toBe(`H\nContent-Type: application/xml\n\n<r>\n  <a>1</a>\n  <b>\n    2${NOTE}`);
+  });
+});
+
+describe('stripTruncation: nothing the viewer added travels as payload', () => {
+  // A replayed request used to carry the viewer's truncation line as the final bytes of
+  // its body, and Repeater's auto Content-Length sized the request to include it, so the
+  // target answered 200 and nothing anywhere reported a problem. Fetching the uncapped
+  // message is the first answer (see the store's `messageForAction`); this is for text
+  // already in hand, such as an Organizer record saved before any of that existed.
+  const VIEW = '[truncated: showing the first 262144 bytes; use Show all for the rest]';
+  const STORED = '[Ngintip: body larger than the view limit; only the first 8388608 bytes are shown]';
+  const SIZED = '[Ngintip: body is 99000000 bytes; only the first 8388608 are shown]';
+
+  it('drops the view-cap line', () => {
+    expect(stripTruncation(`POST /u HTTP/1.1\nHost: h\n\nzzz\n\n${VIEW}`)).toBe('POST /u HTTP/1.1\nHost: h\n\nzzz');
+  });
+
+  it('drops the capture-limit line, in both of its wordings', () => {
+    expect(stripTruncation(`POST /u HTTP/1.1\n\nzzz\n\n${STORED}`)).toBe('POST /u HTTP/1.1\n\nzzz');
+    expect(stripTruncation(`HTTP/1.1 200 OK\n\nzzz\n\n${SIZED}`)).toBe('HTTP/1.1 200 OK\n\nzzz');
+  });
+
+  it('drops both when a body carries both', () => {
+    // The renderer appends one and the flow's stored-partial flag appends the other, so a
+    // body past the capture limit arrives with a pair of them. Stopping at the first would
+    // leave the second as the payload's last bytes, which is the whole bug again.
+    expect(stripTruncation(`POST /u HTTP/1.1\n\nzzz\n\n${VIEW}\n\n${STORED}`)).toBe('POST /u HTTP/1.1\n\nzzz');
+  });
+
+  it('leaves a whole message untouched, byte for byte', () => {
+    const whole = 'POST /u HTTP/1.1\nHost: h\n\n{"a":1}';
+    expect(stripTruncation(whole)).toBe(whole);
+    expect(stripTruncation('GET / HTTP/1.1\nHost: h\n\n')).toBe('GET / HTTP/1.1\nHost: h\n\n');
+    expect(stripTruncation('')).toBe('');
+  });
+
+  it('keeps a body that merely looks like a note', () => {
+    // Only the backend's exact wording, at the very end, inside brackets. A body that is
+    // genuinely about truncation is payload like any other and must survive intact.
+    const lookalike = 'POST /u HTTP/1.1\n\n[truncated: not our note]';
+    expect(stripTruncation(lookalike)).toBe(lookalike);
+    const mid = `POST /u HTTP/1.1\n\n${VIEW} and then more body`;
+    expect(stripTruncation(mid)).toBe(mid);
   });
 });

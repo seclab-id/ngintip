@@ -44,6 +44,10 @@ pub fn opcode_of(kind: &str) -> Result<u8> {
 /// its frames leave by.
 struct Session {
     flow_id: u64,
+    /// The store generation `flow_id` was minted under. Kept beside it because `send` and
+    /// `close` record frames from the caller's thread, outside the reading task, and a
+    /// flow id without the generation it belongs to is not enough to write safely.
+    gen: u64,
     out: mpsc::UnboundedSender<Vec<u8>>,
 }
 
@@ -128,12 +132,22 @@ impl Sockets {
             }
         }
         flow.set_response(StatusCode::SWITCHING_PROTOCOLS, Version::HTTP_11, &res_headers, Bytes::new());
-        let recorded = ctx.store.push(flow).map_err(|e| anyhow!("{e}"))?;
+        // Against `gen`, like every frame that follows it. The flow already carried it,
+        // but `push` is the unconditional variant and threw it away: the handshake row is
+        // the one write in this file that was still going in regardless, and a project
+        // switch during the upstream handshake would have filed it in the new project
+        // under an id from the old one. Narrow, and exactly the same defect as the frames.
+        let recorded = ctx
+            .store
+            .push_batch_at(vec![flow], Some(gen))
+            .map_err(|e| anyhow!("{e}"))?
+            .and_then(|mut rows| rows.pop())
+            .ok_or_else(|| anyhow!("the project this socket was opened in is no longer open"))?;
         ctx.events.emit(crate::proxy::FLOW_EVENT, &recorded);
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let conn_id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        self.open.lock().unwrap().insert(conn_id, Session { flow_id, out: out_tx });
+        self.open.lock().unwrap().insert(conn_id, Session { flow_id, gen, out: out_tx });
 
         // One task owns the socket. Writes arrive on the channel, reads are pumped into
         // the store; when either side ends, the socket is dropped and the id forgotten.
@@ -143,11 +157,15 @@ impl Sockets {
             let mut parser = Parser::default();
             let mut buf = vec![0u8; 16 * 1024];
             if !rest.is_empty() {
-                record(&ctx2, flow_id, "server", parser.feed(&rest));
+                record(&ctx2, flow_id, gen, "server", parser.feed(&rest));
             }
             loop {
-                // Another project is open: this socket belongs to the last one, and its
-                // frames must not land in this one.
+                // Another project is open: this socket belongs to the last one. The write
+                // itself refuses under the old generation, so nothing lands in the wrong
+                // file even if a switch happens between here and the insert; this only
+                // decides how long a socket nobody is recording keeps running. A repeater
+                // socket is the operator's own tab rather than a live engagement's
+                // connection, so it is closed rather than left talking.
                 if ctx2.store.generation() != gen {
                     break;
                 }
@@ -161,7 +179,7 @@ impl Sockets {
                     read = stream.read(&mut buf) => {
                         match read {
                             Ok(0) | Err(_) => break,
-                            Ok(n) => record(&ctx2, flow_id, "server", parser.feed(&buf[..n])),
+                            Ok(n) => record(&ctx2, flow_id, gen, "server", parser.feed(&buf[..n])),
                         }
                     }
                 }
@@ -178,12 +196,12 @@ impl Sockets {
         let opcode = opcode_of(kind)?;
         let open = self.open.lock().unwrap();
         let s = open.get(&conn_id).ok_or_else(|| anyhow!("socket {conn_id} is not open"))?;
-        let flow_id = s.flow_id;
+        let (flow_id, gen) = (s.flow_id, s.gen);
         s.out.send(encode_frame(opcode, payload, true)).map_err(|_| anyhow!("socket {conn_id} has closed"))?;
         drop(open);
         // Recorded as if the proxy had seen it, because as far as the capture is
         // concerned it did: this is traffic the tool sent.
-        record_one(ctx, flow_id, "client", opcode, payload);
+        record_one(ctx, flow_id, gen, "client", opcode, payload);
         Ok(flow_id)
     }
 
@@ -191,13 +209,13 @@ impl Sockets {
     pub fn close(&self, ctx: &Arc<Ctx>, conn_id: u64, code: u16, reason: &str) -> Result<()> {
         let mut payload = code.to_be_bytes().to_vec();
         payload.extend_from_slice(reason.as_bytes());
-        let flow_id = {
+        let (flow_id, gen) = {
             let open = self.open.lock().unwrap();
             let s = open.get(&conn_id).ok_or_else(|| anyhow!("socket {conn_id} is not open"))?;
             let _ = s.out.send(encode_frame(0x8, &payload, true));
-            s.flow_id
+            (s.flow_id, s.gen)
         };
-        record_one(ctx, flow_id, "client", 0x8, &payload);
+        record_one(ctx, flow_id, gen, "client", 0x8, &payload);
         self.open.lock().unwrap().remove(&conn_id);
         Ok(())
     }
@@ -216,16 +234,29 @@ impl Sockets {
 /// Event the UI listens to for a socket's own lifecycle (frames come on [`WS_EVENT`]).
 pub const EVENT: &str = "ws-repeater";
 
-fn record(ctx: &Arc<Ctx>, flow_id: u64, direction: &str, parsed: Vec<crate::ws::Parsed>) {
+fn record(ctx: &Arc<Ctx>, flow_id: u64, gen: u64, direction: &str, parsed: Vec<crate::ws::Parsed>) {
     for m in parsed {
-        record_one(ctx, flow_id, direction, m.opcode, &m.data);
+        record_one(ctx, flow_id, gen, direction, m.opcode, &m.data);
     }
 }
 
-fn record_one(ctx: &Arc<Ctx>, flow_id: u64, direction: &str, opcode: u8, data: &[u8]) {
+/// Write one frame under the generation the socket was opened in, so a socket left open
+/// across a project switch stops recording instead of filing frames under an id that now
+/// belongs to someone else's engagement. `gen` travels with `flow_id` everywhere, because
+/// the two are only meaningful together.
+fn record_one(ctx: &Arc<Ctx>, flow_id: u64, gen: u64, direction: &str, opcode: u8, data: &[u8]) {
     let ts = crate::store::now_ms();
-    if let Ok(msg) = ctx.store.push_ws(flow_id, ts, direction, opcode, data.len() as u64, data) {
-        ctx.events.emit(WS_EVENT, &msg);
+    match ctx.store.push_ws_at(flow_id, ts, direction, opcode, data.len() as u64, data, gen) {
+        Ok(Some(msg)) => ctx.events.emit(WS_EVENT, &msg),
+        // The project this tab was opened in has been closed. Said rather than swallowed:
+        // the relay says it, and a frame silently not recorded is the kind of gap that is
+        // only noticed when someone goes looking for a message they are sure they sent.
+        // The read loop closes the socket on the next turn, so this is not repeated long.
+        Ok(None) => ctx.log_warn(
+            "ws",
+            format!("flow {flow_id}: this socket was opened in a project that is no longer open, so the frame was not recorded"),
+        ),
+        Err(e) => ctx.log_error("ws", format!("store: {e:#}")),
     }
 }
 

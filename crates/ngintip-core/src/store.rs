@@ -952,6 +952,11 @@ impl Store {
         Ok(())
     }
 
+    /// Persist one WebSocket message.
+    ///
+    /// Unconditional, for tests and for callers with no socket of their own. Production
+    /// capture goes through [`Store::push_ws_at`]; see why there.
+    #[cfg(test)]
     pub fn push_ws(
         &self,
         flow_id: u64,
@@ -961,7 +966,50 @@ impl Store {
         length: u64,
         data: &[u8],
     ) -> Result<WsMessage> {
+        Ok(self
+            .push_ws_at(flow_id, ts, direction, opcode, length, data, self.generation())?
+            .expect("the current generation is never the stale one"))
+    }
+
+    /// Persist one WebSocket message, but only while the store is still open on the
+    /// project the socket belongs to. Returns `None` when the write was refused because
+    /// it was not.
+    ///
+    /// `gen` is not optional, unlike [`Store::push_batch_at`]'s. There is no caller that
+    /// wants an unconditional WebSocket write: a frame always belongs to a socket, and a
+    /// socket always belongs to a project. Leaving an opt-out in the signature is how the
+    /// next call site would quietly get it wrong, and a test proving the guard works says
+    /// nothing about whether anyone passes it.
+    ///
+    /// The same protocol as [`Store::push_batch_at`], and for the same reason, which took
+    /// a while to be spelled out for sockets: a WebSocket outlives the request that
+    /// opened it. Flows are queued and written by one thread, so the hazard there is a
+    /// few hundred milliseconds wide; a socket held open across a project switch keeps
+    /// producing frames for as long as the peer talks, which can be hours. Those frames
+    /// carry `flow_id`, minted from the previous project's counter, and every project
+    /// mints from 1, so they land in the new project's file attached to whichever flow
+    /// now holds that id. One client's traffic shown inside another client's project, on
+    /// someone else's request, is a confidentiality problem rather than an untidy one.
+    ///
+    /// The comparison happens AFTER the connection lock is taken. Checking the generation
+    /// first and inserting second is a race, and the window is wide enough to lose: the
+    /// relay already had a check like that at the top of its read loop, which a switch
+    /// could slip past between the check and the insert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_ws_at(
+        &self,
+        flow_id: u64,
+        ts: u64,
+        direction: &str,
+        opcode: u8,
+        length: u64,
+        data: &[u8],
+        gen: u64,
+    ) -> Result<Option<WsMessage>> {
         let db = self.db.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != gen {
+            return Ok(None);
+        }
         db.conn.execute(
             "INSERT INTO ws_messages (flow_id, ts, direction, opcode, length, data)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -973,7 +1021,7 @@ impl Store {
             db.conn.execute("INSERT INTO ws_fts (rowid, text) VALUES (?1, ?2)", params![id, text])?;
         }
         let data = Bytes::copy_from_slice(data);
-        Ok(WsMessage {
+        Ok(Some(WsMessage {
             id: id as u64,
             flow_id,
             ts,
@@ -982,7 +1030,7 @@ impl Store {
             length,
             text: crate::ws::display(opcode, &data),
             data,
-        })
+        }))
     }
 
     /// Messages of one WebSocket flow, oldest first.
@@ -1526,6 +1574,76 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let store = Store::open(&path).unwrap();
         (store, path)
+    }
+
+    /// A WebSocket outlives the request that opened it. Its `flow_id` was minted from
+    /// one project's counter, every project mints from 1, and `ws_messages` is keyed on
+    /// that id with nothing to say which project it meant: frames from a socket left open
+    /// across a switch used to land in the next project's file, hanging off whichever
+    /// flow now holds that id. One client's traffic inside another client's project is
+    /// the thing the generation exists to prevent, and only flows were using it.
+    #[test]
+    fn a_socket_from_a_closed_project_writes_nothing_into_the_next_one() {
+        let (store, path) = store_named("ws-gen");
+        let second = path.with_extension("second.ngintip");
+        let _ = std::fs::remove_file(&second);
+
+        let uri: http::Uri = "http://ws.example/socket".parse().unwrap();
+        let (flow_id, gen) = store.next_id_at();
+        store
+            .push(Flow::request(flow_id, &http::Method::GET, &uri, http::Version::HTTP_11, &HeaderMap::new(), Bytes::new()))
+            .unwrap();
+        assert!(store.push_ws_at(flow_id, 1, "server", 1, 5, b"before", gen).unwrap().is_some());
+        assert_eq!(store.ws_messages(flow_id).unwrap().len(), 1);
+
+        // The operator opens another project. The socket is still talking.
+        store.switch(&second).unwrap();
+        assert_ne!(store.generation(), gen, "the switch did not move the generation");
+
+        let late = store.push_ws_at(flow_id, 2, "server", 1, 5, b"after", gen).unwrap();
+        assert!(late.is_none(), "a frame from the previous project was accepted");
+        assert!(
+            store.ws_messages(flow_id).unwrap().is_empty(),
+            "the previous project's frames are in this project's file",
+        );
+
+        // And a socket opened in THIS project still records, so the guard is not simply
+        // refusing everything.
+        let (next_id, next_gen) = store.next_id_at();
+        assert!(store.push_ws_at(next_id, 3, "client", 1, 2, b"hi", next_gen).unwrap().is_some());
+        assert_eq!(store.ws_messages(next_id).unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&second);
+    }
+
+    /// A refusal leaves nothing behind: the connection is still usable, and a second
+    /// attempt under the same stale generation is refused the same way rather than riding
+    /// in on whatever the first left open.
+    ///
+    /// What this does NOT test, despite being about the same line: that the comparison
+    /// happens under the connection lock rather than before taking it. Both orderings
+    /// pass this, because it is single-threaded. That ordering is argued from the code -
+    /// the atomic is read inside `self.db.lock()`, and `switch` swaps the connection and
+    /// bumps the generation while holding the same lock, so a writer sees either the old
+    /// pair or the new one and never a new connection with an old generation - and
+    /// testing it would need a `switch` racing a loop of stale writes over thousands of
+    /// iterations, or a hook that parks inside the critical section. Written down so the
+    /// name is not read as a guarantee it does not give.
+    #[test]
+    fn a_refused_frame_leaves_the_connection_fit_to_refuse_the_next_one() {
+        let (store, path) = store_named("ws-gen-lock");
+        let gen = store.generation();
+        let second = path.with_extension("second.ngintip");
+        let _ = std::fs::remove_file(&second);
+        store.switch(&second).unwrap();
+        // Two attempts under the stale generation, to be sure the first did not leave the
+        // lock or the connection in a state the second rides in on.
+        assert!(store.push_ws_at(7, 1, "server", 1, 1, b"a", gen).unwrap().is_none());
+        assert!(store.push_ws_at(7, 2, "server", 1, 1, b"b", gen).unwrap().is_none());
+        assert!(store.ws_messages(7).unwrap().is_empty());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&second);
     }
 
     #[test]

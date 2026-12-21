@@ -365,29 +365,85 @@ async fn read_frame(mut from: impl AsyncRead + Unpin, buf: &mut Vec<u8>) -> Opti
     }
 }
 
+/// The relay's channel to its writer, with the accounting attached.
+///
+/// Every frame is registered as it goes INTO the queue. Counting it around the write
+/// instead only ever sees the one frame being written, and reports an empty pipe while
+/// the queue behind it is full: a save taken during a chatty socket would snapshot without
+/// the frames and be told it had waited for them. The HTTP path registers at its send for
+/// the same reason.
+///
+/// A struct rather than a bare sender because there are four places a frame is queued and
+/// any of them forgetting is the same silent gap. Here there is nothing to forget.
+#[derive(Clone)]
+struct Recorder {
+    ctx: Arc<Ctx>,
+    tx: mpsc::UnboundedSender<(Direction, Parsed, u64)>,
+}
+
+impl Recorder {
+    fn send(&self, dir: Direction, msg: Parsed, ts: u64) {
+        self.ctx.note_queued(1);
+        if self.tx.send((dir, msg, ts)).is_err() {
+            // The writer is gone, so nothing will ever come off the queue for this one.
+            self.ctx.note_written(1);
+        }
+    }
+}
+
 /// Wait for both sides to switch protocols, then relay until either closes.
-pub async fn relay(client: OnUpgrade, server: OnUpgrade, flow_id: u64, host: String, ctx: Arc<Ctx>) {
+///
+/// `gen` is the store generation `flow_id` was minted under. A socket can stay open long
+/// after the project that opened it has been closed, and its frames must not be written
+/// into whatever project is open by then; see [`crate::store::Store::push_ws_at`].
+pub async fn relay(client: OnUpgrade, server: OnUpgrade, flow_id: u64, gen: u64, host: String, ctx: Arc<Ctx>) {
     let (client, server) = match tokio::try_join!(client, server) {
         Ok(pair) => pair,
         Err(e) => return ctx.log_error("ws", format!("WebSocket upgrade failed: {e}")),
     };
 
     // One writer per connection keeps messages in the order they were seen.
-    let (tx, mut rx) = mpsc::unbounded_channel::<(Direction, Parsed, u64)>();
+    let (raw_tx, mut rx) = mpsc::unbounded_channel::<(Direction, Parsed, u64)>();
+    let tx = Recorder { ctx: ctx.clone(), tx: raw_tx };
     let writer = tokio::spawn({
         let ctx = ctx.clone();
         async move {
+            let mut dropped = 0usize;
             while let Some((dir, msg, ts)) = rx.recv().await {
                 let store_ctx = ctx.clone();
+                // Counted off however this iteration ends, including a panic in the
+                // blocking write, so a save cannot be left waiting for a frame nobody is
+                // going to write. Queued was counted by `Recorder::send`.
+                let _done = crate::proxy::FlushGuard::new(&ctx, 1);
                 let saved = tokio::task::spawn_blocking(move || {
-                    store_ctx.store.push_ws(flow_id, ts, dir.as_str(), msg.opcode, msg.length, &msg.data)
+                    store_ctx.store.push_ws_at(flow_id, ts, dir.as_str(), msg.opcode, msg.length, &msg.data, gen)
                 })
                 .await;
                 match saved {
-                    Ok(Ok(m)) => ctx.events.emit(WS_EVENT, &m),
+                    Ok(Ok(Some(m))) => ctx.events.emit(WS_EVENT, &m),
+                    // The project this socket belongs to is closed. The relay itself is
+                    // left alone: cutting a live socket because the operator opened
+                    // another project to look at something would break the engagement
+                    // this one is part of. Capture stops, and says so once rather than
+                    // once per frame, because a chatty socket would otherwise fill the
+                    // log with the same line.
+                    Ok(Ok(None)) => {
+                        dropped += 1;
+                        if dropped == 1 {
+                            ctx.log_warn(
+                                "ws",
+                                format!(
+                                    "flow {flow_id}: this socket was opened in a project that is no longer open, so its frames are no longer being recorded"
+                                ),
+                            );
+                        }
+                    }
                     Ok(Err(e)) => ctx.log_error("ws", format!("store: {e:#}")),
                     Err(e) => ctx.log_error("ws", format!("store task: {e}")),
                 }
+            }
+            if dropped > 1 {
+                ctx.log_warn("ws", format!("flow {flow_id}: {dropped} frame(s) went unrecorded in total"));
             }
         }
     });
@@ -421,7 +477,7 @@ async fn pump_intercept(
     flow_id: u64,
     host: String,
     ctx: Arc<Ctx>,
-    tx: mpsc::UnboundedSender<(Direction, Parsed, u64)>,
+    tx: Recorder,
 ) {
     // Frames we send to a server must be masked; frames we send to a client must not.
     let mask = dir == Direction::Client;
@@ -443,7 +499,7 @@ async fn pump_intercept(
             if to.write_all(&encode_frame(frame.opcode, &frame.payload, mask)).await.is_err() {
                 break;
             }
-            let _ = tx.send((dir, Parsed { opcode: frame.opcode, length: frame.payload.len() as u64, data: frame.payload }, now_ms()));
+            tx.send(dir, Parsed { opcode: frame.opcode, length: frame.payload.len() as u64, data: frame.payload }, now_ms());
             continue;
         }
         match &mut msg {
@@ -461,7 +517,7 @@ async fn pump_intercept(
             if to.write_all(&raw).await.is_err() {
                 break;
             }
-            let _ = tx.send((dir, Parsed { opcode, length: decoded.len() as u64, data: decoded }, now_ms()));
+            tx.send(dir, Parsed { opcode, length: decoded.len() as u64, data: decoded }, now_ms());
             continue;
         }
         let binary = std::str::from_utf8(&decoded).is_err() || decoded.contains(&0);
@@ -483,7 +539,7 @@ async fn pump_intercept(
                 if to.write_all(&encode_frame(opcode, &out, mask)).await.is_err() {
                     break;
                 }
-                let _ = tx.send((dir, Parsed { opcode, length: out.len() as u64, data: out }, now_ms()));
+                tx.send(dir, Parsed { opcode, length: out.len() as u64, data: out }, now_ms());
             }
         }
     }
@@ -494,7 +550,7 @@ async fn pump(
     mut from: impl AsyncRead + Unpin,
     mut to: impl AsyncWrite + Unpin,
     dir: Direction,
-    tx: mpsc::UnboundedSender<(Direction, Parsed, u64)>,
+    tx: Recorder,
 ) {
     let mut parser = Parser::default();
     let mut buf = vec![0u8; 16 * 1024];
@@ -509,7 +565,7 @@ async fn pump(
         }
         let ts = now_ms();
         for msg in parser.feed(&buf[..n]) {
-            let _ = tx.send((dir, msg, ts));
+            tx.send(dir, msg, ts);
         }
     }
     let _ = to.shutdown().await;
@@ -554,6 +610,40 @@ fn hex_dump(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame sitting in the relay's queue has to be visible to a save, not just the one
+    /// frame being written at this instant. The counter used to sit around the blocking
+    /// write, where the most it could ever see was 1: a socket talking faster than SQLite
+    /// drains it would let a save snapshot without the backlog and report that it had
+    /// waited for it.
+    #[tokio::test]
+    async fn frames_waiting_in_the_queue_are_what_a_save_waits_for() {
+        let dir = std::env::temp_dir().join(format!("ngintip-wsflush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Arc::new(crate::e2e::test_ctx(&dir));
+
+        // The receiver is held and never read, which is a writer that has not got to them.
+        let (raw_tx, _rx) = mpsc::unbounded_channel::<(Direction, Parsed, u64)>();
+        let tx = Recorder { ctx: ctx.clone(), tx: raw_tx };
+        for i in 0..7u64 {
+            tx.send(Direction::Client, Parsed { opcode: 1, length: 2, data: b"hi".to_vec() }, i);
+        }
+
+        assert_eq!(
+            ctx.flush_writes(std::time::Duration::from_millis(120)),
+            7,
+            "frames in the queue were invisible to a flush",
+        );
+
+        // A send nobody can ever take must not wedge every later save either.
+        drop(_rx);
+        tx.send(Direction::Server, Parsed { opcode: 1, length: 1, data: b"x".to_vec() }, 99);
+        ctx.note_written(7);
+        assert_eq!(ctx.flush_writes(std::time::Duration::from_millis(80)), 0, "a send to a dead writer was never accounted for");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn frame(opcode: u8, fin: bool, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
         let mut out = vec![(if fin { 0x80 } else { 0 }) | opcode];

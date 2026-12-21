@@ -50,8 +50,6 @@ jobs:
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
       - run: npm ci
 
       # The identity has to be in a keychain before the build looks for it, which Tauri
@@ -102,16 +100,69 @@ jobs:
         if: runner.os != 'macOS'
         run: npm run tauri build
 
+      # The CLI. A separate crate that links no webview, so it builds on every runner
+      # without any desktop library present, and it is built AFTER the installers on
+      # purpose: if anything here fails, the bundles above are already done.
+      #
+      # The version comes from the workspace manifest rather than the tag, so a manual
+      # run (where GITHUB_REF_NAME is a branch) still names its files correctly.
+      - name: Build the CLI (macOS, universal)
+        if: runner.os == 'macOS'
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "CLI_VERSION=$VERSION" >> "$GITHUB_ENV"
+          cargo build --release --locked -p ngintip-cli --target aarch64-apple-darwin
+          cargo build --release --locked -p ngintip-cli --target x86_64-apple-darwin
+          mkdir -p cli dist-cli
+          lipo -create -output cli/ngintip \
+            target/aarch64-apple-darwin/release/ngintip \
+            target/x86_64-apple-darwin/release/ngintip
+          lipo -info cli/ngintip
+
+      # Signed with the certificate the step above imported. The hash rather than the
+      # name, because APPLE_SIGNING_IDENTITY is optional (the Tauri CLI infers it) and
+      # codesign has to be told. `--options runtime` is not optional either: Apple
+      # refuses to notarize a binary without the hardened runtime.
+      - name: Sign the CLI
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        run: |
+          ID="$(security find-identity -v -p codesigning build.keychain \
+            | awk '/Developer ID Application/ {print $2; exit}')"
+          [ -n "$ID" ] || { echo "::error::no Developer ID in the build keychain"; exit 1; }
+          codesign --force --timestamp --options runtime --sign "$ID" cli/ngintip
+          codesign -dv --verbose=2 cli/ngintip
+
+      # Zipped whether or not it was signed, because notarytool takes an archive and
+      # never a bare executable. See scripts/notarize-release.sh for the rest of it,
+      # including why no ticket is stapled to this one.
+      - name: Package the CLI (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent cli/ngintip "dist-cli/ngintip-${CLI_VERSION}-macos-universal.zip"
+
+      - name: Build the CLI (Linux, Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          cargo build --release --locked -p ngintip-cli
+          mkdir -p dist-cli
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/ngintip.exe "dist-cli/ngintip-${VERSION}-windows-x86_64.exe"
+          else
+            cp target/release/ngintip "dist-cli/ngintip-${VERSION}-linux-x86_64"
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: ngintip-${{ matrix.os }}
           path: |
-            src-tauri/target/release/bundle/**/*.msi
-            src-tauri/target/release/bundle/**/*.exe
-            src-tauri/target/release/bundle/**/*.deb
-            src-tauri/target/release/bundle/**/*.rpm
-            src-tauri/target/release/bundle/**/*.AppImage
-            src-tauri/target/universal-apple-darwin/release/bundle/**/*.dmg
+            target/release/bundle/**/*.msi
+            target/release/bundle/**/*.exe
+            target/release/bundle/**/*.deb
+            target/release/bundle/**/*.rpm
+            target/release/bundle/**/*.AppImage
+            target/universal-apple-darwin/release/bundle/**/*.dmg
+            dist-cli/*
           if-no-files-found: warn
 
   release:
@@ -131,8 +182,12 @@ jobs:
           mkdir -p release
           # The three uploads keep their own directory trees; the release wants a flat
           # list of installers and nothing else.
+          # `*.exe` already covers the Windows CLI as well as the installer. The macOS
+          # CLI is matched by name rather than by `*.zip`, so that an updater archive
+          # appearing here later does not silently become a release asset.
           find artifacts -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
-            -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) \
+            -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \
+            -o -name 'ngintip-*-macos-universal.zip' -o -name 'ngintip-*-linux-x86_64' \) \
             -exec cp {} release/ \;
           cd release
           # Checksums over the files as published, so anyone can verify a download

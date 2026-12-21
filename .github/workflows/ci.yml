@@ -17,8 +17,25 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  # The engine and the CLI, on every platform, with no desktop toolchain anywhere in the
+  # job. This is the guard that keeps the split real: the moment something in
+  # ngintip-core or ngintip-cli reaches for Tauri, this fails, while the job below would
+  # happily keep building because it has webkit2gtk and Node installed.
+  engine:
+    name: engine + cli (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p ngintip-core -p ngintip-cli
+
   rust:
-    name: rust (${{ matrix.os }})
+    name: app (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +57,4 @@ jobs:
       - run: npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: cargo test --locked
-        working-directory: src-tauri
+      - run: cargo test --locked -p ngintip

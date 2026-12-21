@@ -12,7 +12,7 @@ import { generate, MAX_REQUESTS, defaultPayloadConfig, clearPositions, pacer } f
 import { followRequest, redirectInfo } from './redirect.js';
 import { BRAND, brandKey } from './brand.js';
 import { newInterceptRule, normalizeInterceptRule } from './interceptfilter.js';
-import { prettyBody } from './message.js';
+import { prettyBody, stripTruncation } from './message.js';
 import { normalizeEntry, templateFields, newField, kindInfo, cloneFields } from './vault.js';
 import { dirOf } from './projectName.js';
 import { renderPng } from './flowimage.js';
@@ -250,7 +250,12 @@ function compareVersions(a, b) {
  *  item: the decoded view (History saves), then the typed request (Repeater / Intruder
  *  saves), then the wire request. Lets you edit plaintext while encode_* re-encrypts. */
 function savedEditableRequest(item) {
-  return item.requestExtension || item.requestOriginal || item.request || '';
+  // The stored record keeps any truncation note on purpose: it is how the Organizer
+  // pane tells a reader the body goes on, and a saved copy is capped by design (the
+  // organizer is one blob rewritten on every edit, so megabyte bodies would make each
+  // later write worse). That note must still not leave through a replay, so it is
+  // dropped here, at the boundary, rather than at the point it was saved.
+  return stripTruncation(item.requestExtension || item.requestOriginal || item.request || '');
 }
 
 /** Organizer save fields for a Repeater tab, keeping the Wire / Original / Extension
@@ -2545,7 +2550,9 @@ class Store {
     const f = this.flows.find((x) => x.id === id);
     const where = side === 'request' ? 'req' : 'res';
     const label = `#${id} ${where}${f ? ` ${f.method} ${f.host}${f.path}` : ''}`;
-    this.addToComparer(side === 'request' ? detail.requestRaw : detail.responseRaw, label, where);
+    // The whole message: a diff of two capped views reports "identical" for two bodies
+    // that differ only past 256 KB, and shows the truncation note as a shared line.
+    this.addToComparer(await this.messageForAction(id, detail, side), label, where);
   }
 
   /** Add a blank item to type/paste into directly (returns its id). */
@@ -2576,14 +2583,61 @@ class Store {
     }
   }
 
-  curlFor(detail) {
+  /**
+   * A flow's request or response as the bytes to ACT on: uncapped, and with none of
+   * the viewer's truncation prose inside it.
+   *
+   * `get_flow` serves the 256 KB view. That is right for a pane that must open
+   * instantly, and wrong for every caller that replays, exports or saves the message:
+   * those would put a fraction of the body on the wire with "[truncated: showing the
+   * first 262144 bytes; use Show all for the rest]" as its final bytes, and Repeater's
+   * auto Content-Length recomputes to match, so the send succeeds without complaint
+   * and the replay looks like it worked.
+   *
+   * The extra round-trip only happens for a message the backend marked as capped, and
+   * `#warnIfPartial` reports the one case where even this text is incomplete.
+   */
+  async messageForAction(id, detail, side) {
+    const shown = (side === 'request' ? detail.requestRaw : detail.responseRaw) ?? '';
+    const capped = side === 'request' ? detail.requestTruncatedView : detail.responseTruncatedView;
+    if (!capped) return shown;
+    this.#warnIfPartial(detail, side);
+    // Falls back to the view rather than to nothing: a flow with no response on file
+    // renders as an explanatory placeholder, which is worth more than an empty pane.
+    return (await api.flowMessage(id, side)) || shown;
+  }
+
+  /** Say so when capture itself stopped short, because then no fetch can complete the
+   *  message and the bytes about to be replayed are genuinely not the whole exchange.
+   *  Silence here is what made the capped view dangerous in the first place. */
+  #warnIfPartial(detail, side) {
+    const partial = side === 'request' ? detail.requestStoredPartial : detail.responseStoredPartial;
+    if (!partial) return;
+    const what = side === 'request' ? 'request' : 'response';
+    // No byte count here on purpose: body::CAPTURE_LIMIT lives in Rust, and a number
+    // copied into this string would keep claiming 8 MB after someone changed it.
+    this.#notify(`This ${what} body was larger than the capture limit, so only its start was ever kept`, true);
+  }
+
+  /** The request a Send/Copy action should work from: the decoded view an extension
+   *  produced (so you edit plaintext and encode_* re-encrypts on send), else the real
+   *  wire request at full length. Variants are stored whole, so they need no fetch. */
+  async #requestForAction(id, detail) {
+    return detail.variants?.reqExtension || (await this.messageForAction(id, detail, 'request'));
+  }
+
+  curlFor(detail, raw = null) {
     const { scheme, host } = detail.summary;
-    return toCurl(detail.requestRaw, `${scheme}://${host}`);
+    return toCurl(raw ?? detail.requestRaw, `${scheme}://${host}`);
   }
 
   async copyCurl(id) {
     const detail = await api.getFlow(id);
-    if (detail) await this.copyText(this.curlFor(detail), 'cURL command');
+    if (!detail) return;
+    // The whole request, or the command silently exports a prefix of the upload it
+    // claims to reproduce.
+    const raw = await this.messageForAction(id, detail, 'request');
+    await this.copyText(this.curlFor(detail, raw), 'cURL command');
   }
 
   /** Copy a flow's request or response body (the full, uncapped body). */
@@ -2594,18 +2648,16 @@ class Store {
 
   async sendFlowToRepeater(id) {
     const detail = await api.getFlow(id);
-    if (detail) this.sendToRepeater(detail);
+    if (detail) this.sendToRepeater(detail, await this.#requestForAction(id, detail));
   }
 
   async sendFlowToIntruder(id) {
     const detail = await api.getFlow(id);
     if (!detail) return;
     const { scheme, host } = detail.summary;
-    // Seed with the decoded request when an extension produced one, so positions are
-    // marked on readable plaintext and encode_* re-encrypts each attack request on send
-    // (same as Send to Repeater). Falls back to the real (wire) request otherwise.
-    const raw = detail.variants?.reqExtension || detail.requestRaw;
-    this.sendToIntruder({ target: `${scheme}://${host}`, raw });
+    // Positions are marked on the decoded request when an extension produced one, so
+    // encode_* re-encrypts each attack request on send (same as Send to Repeater).
+    this.sendToIntruder({ target: `${scheme}://${host}`, raw: await this.#requestForAction(id, detail) });
   }
 
   /** Look up the latest published release on GitHub and flag if it is newer than the
@@ -2721,12 +2773,14 @@ class Store {
     api.openUrl(this.update.url || `https://github.com/${BRAND.repo}/releases`).catch(() => {});
   }
 
-  sendToRepeater(detail) {
+  /** `raw` is the request to seed the tab with, already resolved by the caller (the
+   *  decoded view when an extension produced one, else the full wire request). It is
+   *  passed in rather than read off `detail` because the detail carries the capped
+   *  VIEW of the request, which must never be what gets replayed. Callers that have
+   *  no id to fetch from (a test, a synthetic flow) may omit it and get that view. */
+  sendToRepeater(detail, raw = null) {
     const { scheme, host, status, path } = detail.summary;
-    // Seed with the decoded request when an extension produced one, so you edit
-    // readable plaintext in Repeater; encode_* re-encrypts it on send. Falls back
-    // to the real (wire) request when there is no decoded view.
-    const raw = detail.variants?.reqExtension || detail.requestRaw;
+    raw = raw ?? detail.variants?.reqExtension ?? detail.requestRaw;
     // A handshake is the one request that cannot be replayed: the 101 is spent the
     // moment it is answered, and a tab holding one can only ever answer "unsupported
     // scheme ws". Whatever asked for this - the menu, Cmd+R, a button elsewhere -
@@ -3089,7 +3143,14 @@ class Store {
 
   /** Save the right-clicked History flow into the Organizer (request + response).
    *  Keeps the extension / original variants so the saved detail shows the same
-   *  Wire / Extension / Original switcher History does. */
+   *  Wire / Extension / Original switcher History does.
+   *
+   *  Deliberately the capped VIEW of each message, unlike every Send/Copy action: the
+   *  organizer is a single blob rewritten on every edit, so embedding megabyte bodies
+   *  would make each later write worse, and the flow id is the authoritative pointer.
+   *  The truncation note is saved with it on purpose - it is how the pane tells a
+   *  reader the body goes on - and `savedEditableRequest` drops it again before
+   *  anything replays the record. */
   async saveFlowToOrganizer(id, collectionId) {
     const detail = await api.getFlow(id);
     if (!detail) return;

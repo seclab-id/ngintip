@@ -77,6 +77,7 @@
           <a href="automation.html">Rules and Passive Scan</a>
           <a href="extensions.html">Extensions</a>
           <a href="mcp.html" aria-current="page">MCP server</a>
+          <a href="cli.html">Command line</a>
           <p class="toc-title">Reference</p>
           <a href="tools.html">Decoder and Comparer</a>
           <a href="projects.html">Projects and Footprint</a>
@@ -95,6 +96,10 @@
   reach a loopback port like any other address, so the endpoint also refuses any request carrying a browser
   <code>Origin</code> for a site that is not loopback, or a <code>Host</code> that is a name pointed at one.
   A real MCP client is not a browser and sends neither, so nothing you connect with changes.
+</p>
+<p>
+  If your client can speak MCP over stdin and stdout, <a href="cli.html"><code>ngintip mcp --stdio</code></a>
+  serves the same tools with no socket at all, which leaves nothing for a page to reach in the first place.
 </p>
 
 <h2 id="tools">What it exposes</h2>
@@ -157,7 +162,7 @@
 </p>
         <nav class="pager" aria-label="Page">
           <a class="prev" href="extensions.html"><span>Previous</span>Extensions</a>
-          <a class="next" href="tools.html"><span>Next</span>Decoder and Comparer</a>
+          <a class="next" href="cli.html"><span>Next</span>Command line</a>
         </nav>
       </article>
     </div>

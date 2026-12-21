@@ -436,22 +436,27 @@
          the card into a wall of text nobody reads; the one time you want the detail is
          when you are about to touch that field.
          Drawn here rather than left to the native `title` tooltip, which this webview
-         does not reliably show. tabindex makes it reachable without a mouse. -->
+         does not reliably show.
+         Reachable without a mouse through the FIELD, not the hint: a span is not
+         interactive, so giving it a tabindex made a focus stop that does nothing when
+         you land on it (a screen reader there reads the label, never the hint, because
+         the text lives in an attribute). Tabbing to the input now shows its explanation,
+         which is one stop instead of two and is where a keyboard user is going anyway. -->
     <div class="form">
       <label>
-        <span class="hint" tabindex="0" data-hint="Async runtime threads for the proxy. 0 = Auto (one per CPU core, recommended). Takes effect after an app restart.">Worker threads</span>
+        <span class="hint" data-hint="Async runtime threads for the proxy. 0 = Auto (one per CPU core, recommended). Takes effect after an app restart.">Worker threads</span>
         <input class="input mono" type="number" min="0" max="256" bind:value={threadsInput} onchange={() => store.setThreads(threadsInput)} />
       </label>
       <label>
-        <span class="hint" tabindex="0" data-hint="How many opened requests stay in memory for instant re-open (default {DETAIL_CACHE_MAX}). Higher = snappier revisits but more RAM. Applies right away.">Detail cache (flows)</span>
+        <span class="hint" data-hint="How many opened requests stay in memory for instant re-open (default {DETAIL_CACHE_MAX}). Higher = snappier revisits but more RAM. Applies right away.">Detail cache (flows)</span>
         <input class="input mono" type="number" min="5" max="2000" bind:value={cacheInput} onchange={() => store.setDetailCacheMax(cacheInput)} />
       </label>
       <label>
-        <span class="hint" tabindex="0" data-hint="Seconds, default {LATE_AFTER_SEC}. A request still out at the target is badged WAIT; past this it is badged LATE. 0 = never escalate. Changes the badge only: nothing is cancelled or rewritten, and a response arriving later still lands normally with its real duration. Saved in this project.">Call a wait late after</span>
+        <span class="hint" data-hint="Seconds, default {LATE_AFTER_SEC}. A request still out at the target is badged WAIT; past this it is badged LATE. 0 = never escalate. Changes the badge only: nothing is cancelled or rewritten, and a response arriving later still lands normally with its real duration. Saved in this project.">Call a wait late after</span>
         <input class="input mono" type="number" min="0" max="86400" step="10" bind:value={lateInput} onchange={() => store.setLateAfterSec(lateInput)} />
       </label>
       <label>
-        <span class="hint" tabindex="0" data-hint="Seconds, default {GIVE_UP_AFTER_SEC} (3 minutes); 0 = never give up. Unlike the badge above this is a real deadline: at that point the request is actually dropped and the row records that Ngintip stopped waiting, not that the target failed. Set 0 while measuring an endpoint you already know is slow. Saved in this project.">Give up waiting after</span>
+        <span class="hint" data-hint="Seconds, default {GIVE_UP_AFTER_SEC} (3 minutes); 0 = never give up. Unlike the badge above this is a real deadline: at that point the request is actually dropped and the row records that Ngintip stopped waiting, not that the target failed. Set 0 while measuring an endpoint you already know is slow. Saved in this project.">Give up waiting after</span>
         <input class="input mono" type="number" min="0" max="86400" step="30" bind:value={giveUpInput} onchange={() => store.setGiveUpAfter(giveUpInput)} />
       </label>
     </div>
@@ -1282,7 +1287,8 @@
     transition: opacity 0.12s ease 0.25s, visibility 0s linear 0.37s;
   }
   .hint:hover::after,
-  .hint:focus-visible::after {
+  /* The hint belongs to the field beside it, so focusing the field shows it. */
+  .form label:focus-within .hint::after {
     opacity: 1;
     visibility: visible;
     transition: opacity 0.12s ease 0.25s, visibility 0s linear 0.25s;

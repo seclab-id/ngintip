@@ -1,6 +1,8 @@
 # Dependencies and build output
 node_modules/
 dist/
+# One workspace, so one target directory, at the root.
+/target/
 src-tauri/target/
 src-tauri/gen/schemas/
 temp_*

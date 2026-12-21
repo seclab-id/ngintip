@@ -77,6 +77,7 @@
           <a href="automation.html">Rules and Passive Scan</a>
           <a href="extensions.html">Extensions</a>
           <a href="mcp.html">MCP server</a>
+          <a href="cli.html">Command line</a>
           <p class="toc-title">Reference</p>
           <a href="tools.html">Decoder and Comparer</a>
           <a href="projects.html">Projects and Footprint</a>
@@ -106,6 +107,16 @@
   Raw shows the bytes as they crossed the wire. Pretty re-indents a JSON or markup body for reading, without rewriting
   it: an escape like <code>\u0063</code>, an escaped solidus or a duplicate key stays exactly as the target sent it.
   Preview renders an HTML response in a sandboxed frame, and a binary body gets a hex dump instead of mojibake.
+</p>
+<p>
+  A body over 256 KB opens as a preview of its start, with a <strong>Show all</strong> button for the rest. That cap is
+  about how fast the pane opens and nothing else: the body is kept whole, and every action that works from the message
+  rather than displaying it uses the whole thing, whether or not you pressed the button. Sending a 20 MB upload to
+  Repeater replays all of it; <strong>Copy as cURL</strong> exports all of it.
+</p>
+<p>
+  There is one real limit. Capture stops at 8 MB per body, so a larger one is only kept up to that point, and a replay
+  of it says so when you start it. Past that size the bytes are genuinely not on disk, and no view can produce them.
 </p>
 
 <h2 id="truth">Rows that never got an answer</h2>

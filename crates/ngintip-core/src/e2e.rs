@@ -711,7 +711,7 @@ async fn a_recorded_repeater_send_tells_its_hooks_which_row_it_becomes() {
 
     let target = format!("http://{}", h.origin);
     let raw = "GET /echo HTTP/1.1\nHost: replaced\nConnection: close\n\n";
-    let res = crate::commands::send_recorded(&h.ctx, None, &target, raw, true).await.unwrap();
+    let res = crate::repeater::send_recorded(&h.ctx, None, &target, raw, true).await.unwrap();
     let flow_id = res.flow_id.expect("a recorded send hands back its row id");
 
     // The row really is in History under that id, which is what makes the number the
@@ -921,6 +921,48 @@ async fn a_buffered_response_abandoned_mid_body_still_leaves_the_request_in_hist
     let flow = flow_by_id(&h, &events[0]);
     assert_eq!(flow.summary.error, None, "a request with no answer on file is not a failure");
     assert_eq!(flow.summary.duration_ms, 0);
+}
+
+/// The reported 0.5.0 bug, end to end: upload a 1.3 MB body through the proxy, then ask
+/// for the two texts the UI serves from that stored flow. `get_flow` fills the panes
+/// from the first; every Send/Copy action now reads the second. Before the fix they both
+/// came from the first, so replaying the upload sent 20% of it with the viewer's note
+/// as the final bytes of the payload.
+///
+/// Reproduced on a real listener rather than a hand-built Flow because the bug's whole
+/// shape is that the data was never missing: capture keeps the body whole, and the loss
+/// happened later, on the way to the screen.
+#[tokio::test]
+async fn an_upload_is_replayed_whole_even_though_the_pane_shows_part_of_it() {
+    let h = Harness::start("replay-whole").await;
+    let n = 1_300_000;
+    let req = Request::post(h.url("/len"))
+        .header("content-type", "application/octet-stream")
+        .body(body::full(vec![b'z'; n]))
+        .unwrap();
+    let res = client_via(h.proxy).request(req).await.unwrap();
+    assert_eq!(body_text(res).await, n.to_string(), "the origin received every byte");
+
+    let events = h.wait_events(proxy::FLOW_EVENT, 1).await;
+    let flow = flow_by_id(&h, events.last().unwrap());
+    assert_eq!(flow.req_body.len(), n, "stored whole, so nothing here is about capture");
+    assert!(!flow.req_truncated);
+
+    // What get_flow puts in the pane, and the flag that tells the UI to fetch more.
+    let view = crate::raw::request_text(&flow);
+    assert!(crate::raw::view_truncated(&flow.req_headers, &flow.req_body), "offers Show all");
+    assert!(view.len() < n / 4, "the pane holds a fraction: {} of {n}", view.len());
+
+    // What a replay now sends, byte for byte, with the head measured rather than assumed.
+    let replay = crate::raw::request_text_for_processing(&flow);
+    let (head, body) = replay.split_once("\n\n").expect("head and body");
+    assert_eq!(body.len(), n, "every byte of the upload");
+    assert!(!replay.contains("[truncated"), "no viewer prose in the payload");
+
+    // Content-Length still describes the real upload, so the request stays self
+    // consistent without Repeater having to recompute it. That matters because auto
+    // length is what hid the bug: it quietly resized the request to fit the short body.
+    assert!(head.to_ascii_lowercase().contains(&format!("content-length: {n}")), "head: {head}");
 }
 
 #[tokio::test]
@@ -1421,7 +1463,7 @@ async fn decode_hook_shows_plaintext_without_changing_the_wire() {
 
     // The "Decoded" view, through the one helper the window and the MCP server share,
     // so this can no longer drift from what either of them actually shows.
-    let decoded = crate::commands::flow_variants(&h.ctx, &flow).res_extension.expect("a decoded view");
+    let decoded = crate::repeater::flow_variants(&h.ctx, &flow).res_extension.expect("a decoded view");
     assert!(decoded.contains("SECRET-42"), "the decoded view is the plaintext");
 
     let _ = std::fs::remove_dir_all(&sdir);
@@ -1519,7 +1561,7 @@ async fn repeater_encodes_the_sent_request_and_decodes_the_response() {
     let target = format!("http://{}", h.origin);
     let raw = "POST /echo-enc HTTP/1.1\r\nHost: HOSTVALUE\r\nContent-Type: application/json\r\n\r\n{\"ping\":\"hello\"}"
         .replace("HOSTVALUE", &h.origin.to_string());
-    let res = crate::commands::send_and_record(&h.ctx, 1, &target, &raw, true).await.expect("send ok");
+    let res = crate::repeater::send_and_record(&h.ctx, 1, &target, &raw, true).await.expect("send ok");
 
     // The response shown is DECODED (decode_response ran via ctx.host).
     assert!(res.response_raw.contains("echo:") && res.response_raw.contains("hello"), "decoded response:\n{}", res.response_raw);
@@ -1539,7 +1581,7 @@ async fn extensions_are_stored_and_loaded_per_project() {
     let h = Harness::start("ext-per-project").await;
 
     // A project with no extensions setting loads none (a blank project has none).
-    crate::commands::load_extensions_into(&h.ctx);
+    crate::session::load_extensions_into(&h.ctx);
     assert!(h.ctx.extensions.status().extensions.is_empty(), "blank project has no extensions");
 
     // Save an extension (with its embedded script copy) + the on/off state into THIS
@@ -1557,7 +1599,7 @@ async fn extensions_are_stored_and_loaded_per_project() {
     h.ctx.store.put_setting("extensions_enabled", &serde_json::json!(true)).unwrap();
 
     // Loading the project brings the extension AND its on/off state back.
-    crate::commands::load_extensions_into(&h.ctx);
+    crate::session::load_extensions_into(&h.ctx);
     let st = h.ctx.extensions.status();
     assert_eq!(st.extensions.len(), 1, "the project's extension is loaded");
     assert_eq!(st.extensions[0].id, "x1");
@@ -1583,8 +1625,8 @@ async fn extension_interpreter_venv_and_console_are_per_project() {
     h.ctx.store.put_setting("venv_path", &serde_json::json!(fake_venv.to_string_lossy())).unwrap();
     h.ctx.store.put_setting("extension_logs", &serde_json::json!(["hello from last session"])).unwrap();
 
-    crate::commands::apply_project_python_venv(&h.ctx, &sdir, None);
-    crate::commands::load_extensions_into(&h.ctx);
+    crate::session::apply_project_python_venv(&h.ctx, &sdir, None);
+    crate::session::load_extensions_into(&h.ctx);
 
     let st = h.ctx.extensions.status();
     assert_eq!(st.python.as_deref(), Some(fake_python.to_string_lossy().as_ref()), "the project's interpreter is applied");
@@ -1731,13 +1773,13 @@ async fn extension_scope_controls_where_it_runs() {
     // Scope "proxy": a Repeater send is NOT transformed.
     h.ctx.extensions.set_extensions(vec![spec("proxy")]);
     h.ctx.extensions.set_enabled(true);
-    let res = crate::commands::send_recorded(&h.ctx, None, &target, &raw, true).await.unwrap();
+    let res = crate::repeater::send_recorded(&h.ctx, None, &target, &raw, true).await.unwrap();
     assert!(!res.response_raw.to_lowercase().contains("x-ext: applied"), "proxy-scope must not run in Repeater:\n{}", res.response_raw);
     assert!(res.request_final.is_none(), "nothing transformed the request, so there is no second version");
 
     // Scope "repeater": the same send IS transformed (origin echoes the added header).
     h.ctx.extensions.set_extensions(vec![spec("repeater")]);
-    let res = crate::commands::send_recorded(&h.ctx, None, &target, &raw, true).await.unwrap();
+    let res = crate::repeater::send_recorded(&h.ctx, None, &target, &raw, true).await.unwrap();
     assert!(res.response_raw.to_lowercase().contains("x-ext: applied"), "repeater-scope should run in Repeater:\n{}", res.response_raw);
     // The reply itself says what was actually sent. The MCP server has no other way to
     // see the transformed message, and reports it as `requestSent`.
@@ -1765,7 +1807,7 @@ async fn a_recorded_send_hands_back_an_id_that_reads_back_the_same_exchange() {
     let target = format!("http://{}", h.origin);
     let raw = format!("GET /echo HTTP/1.1\r\nHost: {}\r\nX-Probe: flowid\r\nConnection: close\r\n\r\n", h.origin);
 
-    let res = crate::commands::send_recorded(&h.ctx, None, &target, &raw, true).await.unwrap();
+    let res = crate::repeater::send_recorded(&h.ctx, None, &target, &raw, true).await.unwrap();
     let id = res.flow_id.expect("the send reports the flow it recorded");
     assert!(res.flow_ts.is_some(), "and pins the citation in time, since ids are reseeded when History is emptied");
 
@@ -1869,7 +1911,7 @@ async fn repeater_scope_extension_transforms_ui_send() {
     let raw = format!("GET /echo HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", h.origin);
     // The interactive Repeater tab path (send_raw with a tab -> send_and_record); bulk
     // Intruder sends (repeater_send, no tab) deliberately skip extensions.
-    let res = crate::commands::send_and_record(&h.ctx, 1, &target, &raw, true).await.unwrap();
+    let res = crate::repeater::send_and_record(&h.ctx, 1, &target, &raw, true).await.unwrap();
 
     // Final response carries the response-transform header; the origin echoed the request one.
     assert!(res.response_raw.to_lowercase().contains("x-ext-res: seen"), "response transformed:\n{}", res.response_raw);
@@ -2290,14 +2332,14 @@ async fn repeater_picks_protocol_from_request_line() {
     let origin = spawn_tls_origin_with(&h.ctx.ca, true).await;
     let target = format!("https://{origin}");
 
-    let res = crate::commands::repeater_send(&h.ctx, &target, &format!("GET /echo HTTP/2\nHost: {origin}\nX-A: 1\n\n"), true)
+    let res = crate::repeater::repeater_send(&h.ctx, &target, &format!("GET /echo HTTP/2\nHost: {origin}\nX-A: 1\n\n"), true)
         .await
         .unwrap();
     assert!(res.response_raw.starts_with("HTTP/2 200"), "{}", res.response_raw);
     assert!(res.response_raw.contains("GET /echo HTTP/2.0"), "{}", res.response_raw);
     assert!(!res.response_raw.contains("\nhost:"), "Host folded into :authority: {}", res.response_raw);
 
-    let res = crate::commands::repeater_send(
+    let res = crate::repeater::repeater_send(
         &h.ctx,
         &target,
         &format!("POST /echo HTTP/1.1\nHost: {origin}\nContent-Type: multipart/form-data; boundary=x\nContent-Length: 1\n\n--x\nA\n--x--"),
@@ -2312,7 +2354,7 @@ async fn repeater_picks_protocol_from_request_line() {
 
 #[tokio::test]
 async fn repeater_history_records_sends_per_tab() {
-    use crate::commands::send_and_record;
+    use crate::repeater::send_and_record;
     use crate::store::REPEATER_HISTORY_LIMIT;
 
     let h = Harness::start("repeater-history").await;
@@ -2558,7 +2600,7 @@ async fn repeater_send_recomputes_content_length_against_test_server() {
 
     // A body was added/edited but no Content-Length was set: send must add one.
     let raw = format!("POST /echo HTTP/1.1\r\nHost: {addr}\r\n\r\nrole=admin");
-    let res = crate::commands::repeater_send(&ctx, &target, &raw, true).await.unwrap();
+    let res = crate::repeater::repeater_send(&ctx, &target, &raw, true).await.unwrap();
     assert!(res.response_raw.contains("Actual body bytes: 10"), "{}", res.response_raw);
     assert!(res.response_raw.contains("Content-Length header: 10"), "auto-added CL: {}", res.response_raw);
     assert!(res.response_raw.contains("Content-Length matches body: yes"), "{}", res.response_raw);
@@ -2566,7 +2608,7 @@ async fn repeater_send_recomputes_content_length_against_test_server() {
 
     // A stale Content-Length is corrected to match the (edited) body.
     let stale = format!("POST /echo HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 3\r\n\r\nrole=admin");
-    let res = crate::commands::repeater_send(&ctx, &target, &stale, true).await.unwrap();
+    let res = crate::repeater::repeater_send(&ctx, &target, &stale, true).await.unwrap();
     assert!(res.response_raw.contains("Content-Length header: 10"), "recomputed CL: {}", res.response_raw);
     assert!(res.response_raw.contains("Content-Length matches body: yes"), "{}", res.response_raw);
 
@@ -2574,9 +2616,9 @@ async fn repeater_send_recomputes_content_length_against_test_server() {
     // off, and recomputes it when auto is on. (What hyper puts on the wire is a
     // separate concern; here we verify the header we hand it.)
     let wrong = format!("POST /echo HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\n\r\nrole=admin");
-    let (kept, _) = crate::commands::repeater_request(&target, &wrong, false, None).unwrap();
+    let (kept, _) = crate::repeater::repeater_request(&target, &wrong, false, None).unwrap();
     assert_eq!(kept.headers().get("content-length").unwrap(), "4", "auto off keeps it verbatim");
-    let (fixed, _) = crate::commands::repeater_request(&target, &wrong, true, None).unwrap();
+    let (fixed, _) = crate::repeater::repeater_request(&target, &wrong, true, None).unwrap();
     assert_eq!(fixed.headers().get("content-length").unwrap(), "10", "auto on recomputes");
 }
 
@@ -2587,7 +2629,7 @@ fn h2_repeater_request_drops_connection_headers() {
 
     // Over HTTP/2, connection-specific headers must be dropped (they'd cause a
     // "stream error: protocol error" reset upstream).
-    let (req, proto) = crate::commands::repeater_request("https://example.com", raw, true, None).unwrap();
+    let (req, proto) = crate::repeater::repeater_request("https://example.com", raw, true, None).unwrap();
     assert_eq!(proto, Proto::PreferHttp2);
     assert!(req.headers().get("te").is_none(), "te dropped for h2");
     assert!(req.headers().get("connection").is_none(), "connection dropped for h2");
@@ -2596,13 +2638,13 @@ fn h2_repeater_request_drops_connection_headers() {
 
     // HTTP/1.1 keeps them (they're legitimate there).
     let raw1 = raw.replacen("HTTP/2", "HTTP/1.1", 1);
-    let (req1, proto1) = crate::commands::repeater_request("https://example.com", &raw1, true, None).unwrap();
+    let (req1, proto1) = crate::repeater::repeater_request("https://example.com", &raw1, true, None).unwrap();
     assert_eq!(proto1, Proto::Http1);
     assert!(req1.headers().get("connection").is_some());
     assert!(req1.headers().get("te").is_some());
 
     // Forcing HTTP/1.1 on an HTTP/2 request line also keeps them (the retry path).
-    let (req2, proto2) = crate::commands::repeater_request("https://example.com", raw, true, Some(Proto::Http1)).unwrap();
+    let (req2, proto2) = crate::repeater::repeater_request("https://example.com", raw, true, Some(Proto::Http1)).unwrap();
     assert_eq!(proto2, Proto::Http1);
     assert!(req2.headers().get("te").is_some());
 }
@@ -2612,7 +2654,7 @@ fn h2_repeater_request_drops_connection_headers() {
 #[test]
 #[ignore]
 fn stress_compression_stats() {
-    use crate::commands::compress_bytes;
+    use crate::session::compress_bytes;
     use http::{HeaderMap, Method, StatusCode, Uri, Version};
 
     fn build(n: usize) -> (usize, usize) {
@@ -2659,7 +2701,7 @@ fn stress_compression_stats() {
 
 #[test]
 fn compressed_ngintip_round_trips_and_shrinks() {
-    use crate::commands::{compress_bytes, decompress_bytes, is_compressed};
+    use crate::session::{compress_bytes, decompress_bytes, is_compressed};
 
     // Build a real project with some repetitive, compressible content.
     let dir = temp_dir("compress");

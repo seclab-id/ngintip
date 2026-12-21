@@ -52,9 +52,13 @@ export function softWrapLong(text, max = MAX_LINE) {
     let i = 0;
     while (i < line.length) {
       let end = Math.min(line.length, i + max);
-      // Don't split a UTF-16 surrogate pair across the boundary.
+      // Don't split a UTF-16 surrogate pair across the boundary. `end > i + 1` is the
+      // part that matters: backing off the boundary must not land it back on `i`, or
+      // this pushes an empty chunk and never moves. No caller can reach that today
+      // (every one of them takes `MAX_LINE`), but it is the same shape as the renderer
+      // hang that shipped in 0.5.0, so it is answered here rather than remembered.
       const c = line.charCodeAt(end - 1);
-      if (end < line.length && c >= 0xd800 && c <= 0xdbff) end -= 1;
+      if (end > i + 1 && end < line.length && c >= 0xd800 && c <= 0xdbff) end -= 1;
       out.push(line.slice(i, end));
       i = end;
     }
@@ -133,7 +137,14 @@ function reindentJson(src) {
         i += 1;
       }
     } else if (c === '}' || c === ']') {
-      indent -= 1;
+      // Clamped at zero because this runs on text that is NOT required to parse: `cut`
+      // lets a truncated body through, and a body only has to start with `{` or `[` to
+      // qualify. One closer more than its openers (a concatenated response, a stream of
+      // objects, a server bug) used to make `indent` negative and `'  '.repeat(-1)` throw
+      // RangeError, inside the `$derived` behind the message pane and with no boundary
+      // above it, so a reply from the target took the pane down. Found by the sweep in
+      // scripts/text-fuzz.mjs, not by a report.
+      indent = Math.max(0, indent - 1);
       out.push(pad(), c);
       i += 1;
     } else if (c === ',') {
@@ -158,18 +169,43 @@ function reindentJson(src) {
 // switch was the same (1.6 / 4.3 / 9.0). Neither earned its complexity, so this stayed
 // the readable one.
 
-// The backend caps the default body view at raw.rs VIEW_LIMIT (256 KB) and says so in
-// a line it appends. That line matters here: the text in front of it is a document with
-// its tail cut off, usually mid-string, so it cannot parse. Pretty therefore used to
+// The backend appends a line to a body it could not show whole, and there are two
+// reasons it does: the viewer's 256 KB cap (raw.rs VIEW_LIMIT), and capture itself
+// having stopped at body::CAPTURE_LIMIT. A body can carry BOTH, in that order, because
+// the renderer adds one and the flow's stored-partial flag adds the other.
+//
+// Matching them matters twice over. Here, the text in front of the line is a document
+// with its tail cut off, usually mid-string, so it cannot parse: Pretty used to
 // disappear at exactly the size where reading one 256 KB line by hand is hopeless.
-const TRUNCATION_NOTE = /\n*\[truncated: showing the first \d+ bytes; use Show all for the rest\]\s*$/;
+// And at any replay boundary the line is worse than unhelpful - it would travel as the
+// last bytes of the body (see `stripTruncation`).
+const ONE_NOTE = String.raw`\[(?:truncated: showing the first \d+ bytes; use Show all for the rest|[^\]\n]*: body (?:is \d+ bytes; only the first \d+ are|larger than the view limit; only the first \d+ bytes are) shown)\]`;
+const TRUNCATION_NOTE = new RegExp(String.raw`\n*(?:${ONE_NOTE}\n*)*${ONE_NOTE}\s*$`);
 
-/** `{ text, note }`: the body without the backend's truncation line, and that line
- *  (empty when the body is whole). The note is handed back unchanged so a formatted
- *  view still ends by saying the body goes on. */
+/** `{ text, note }`: the body without the backend's truncation line(s), and those
+ *  lines (empty when the body is whole). The note is handed back unchanged so a
+ *  formatted view still ends by saying the body goes on. */
 export function splitTruncation(body) {
   const m = (body ?? '').match(TRUNCATION_NOTE);
   return m ? { text: body.slice(0, m.index), note: body.slice(m.index) } : { text: body ?? '', note: '' };
+}
+
+/** A whole message with any truncation note dropped from the end of its body.
+ *
+ *  For a replay, an export or anything else that turns text back into bytes. The note
+ *  is English prose the viewer added; left in, it becomes the last bytes of the body
+ *  the target receives, and Repeater's auto Content-Length sizes the request to
+ *  include it, so nothing anywhere reports a problem. Shortening a body that is
+ *  already short is the lesser wrong: the alternative is sending a sentence as data.
+ *
+ *  The first choice is always to fetch the message that never had a note (see the
+ *  store's `messageForAction`). This is for text that is already in hand - a record
+ *  saved before this existed, something pasted in - where there is nothing to fetch. */
+export function stripTruncation(raw = '') {
+  const { head, body } = splitMessage(raw);
+  if (!body) return raw;
+  const { text } = splitTruncation(body);
+  return text === body ? raw : `${head}\n\n${text}`;
 }
 
 /** A bare JSON document re-indented, or null when it is not JSON.

@@ -40,6 +40,11 @@ gh release download "$TAG" --repo "$REPO" --pattern '*.dmg' --dir . --clobber
 DMG="$(ls -1 ./*.dmg 2>/dev/null | head -1)"
 [ -n "${DMG:-}" ] || { echo "no .dmg in release $TAG" >&2; exit 1; }
 echo "    $(basename "$DMG")"
+# The CLI, from 0.6.0 on. Older tags have none and that is not an error.
+gh release download "$TAG" --repo "$REPO" --pattern 'ngintip-*-macos-universal.zip' \
+  --dir . --clobber 2>/dev/null || true
+CLI_ZIP="$(ls -1 ./ngintip-*-macos-universal.zip 2>/dev/null | head -1)"
+[ -z "${CLI_ZIP:-}" ] || echo "    $(basename "$CLI_ZIP")"
 
 echo "==> Checking it is signed before asking Apple to vouch for it"
 # Notarization of an unsigned bundle fails deep inside Apple's service with a report
@@ -70,6 +75,31 @@ APP="$(ls -1d "$MOUNT"/*.app | head -1)"
 spctl -a -vvv -t install "$APP" 2>&1 || true
 hdiutil detach "$MOUNT" -quiet
 
+# The CLI is a bare Mach-O executable inside a zip, and the difference from the .dmg
+# matters: `stapler` attaches a ticket to a bundle, a disk image or an installer package,
+# and there is nowhere on an executable to put one. So this one is notarized and NOT
+# stapled, which means Gatekeeper asks Apple the first time it runs. Online it is silent;
+# offline, the very first run of a freshly downloaded copy is refused. Shipping it
+# un-notarized instead would mean telling people to run `xattr -d`, which teaches the one
+# habit a tool like this should not be teaching.
+#
+# Nothing rewrites the zip, so its checksum is the same before and after and it does not
+# need re-uploading.
+if [ -n "${CLI_ZIP:-}" ]; then
+  echo "==> Submitting the CLI (notarized, not stapled: see the note in this script)"
+  codesign -dv --verbose=2 "$CLI_ZIP" 2>&1 | grep -E 'Authority|TeamIdentifier' || {
+    echo "    that zip is not signed; skipping it rather than failing the .dmg" >&2
+    CLI_ZIP=""
+  }
+fi
+if [ -n "${CLI_ZIP:-}" ]; then
+  if ! xcrun notarytool submit "$CLI_ZIP" --keychain-profile "$PROFILE" --wait; then
+    echo "    CLI notarization was rejected; the .dmg above is still fine." >&2
+    echo "    xcrun notarytool log <submission-id> --keychain-profile \"$PROFILE\"" >&2
+    exit 1
+  fi
+fi
+
 echo "==> Putting the stapled .dmg back and rebuilding the checksums"
 gh release upload "$TAG" "$DMG" --repo "$REPO" --clobber
 
@@ -77,8 +107,10 @@ gh release upload "$TAG" "$DMG" --repo "$REPO" --clobber
 # not just the file that changed.
 gh release download "$TAG" --repo "$REPO" --dir . --clobber --pattern '*' || true
 rm -f SHA256SUMS.txt
-shasum -a 256 -- *.dmg *.msi *.exe *.deb *.rpm *.AppImage 2>/dev/null \
-  | sed 's|\./||' > SHA256SUMS.txt
+# Everything that is left, rather than a list of extensions: 0.6.0 added a CLI binary and
+# a zip, and a list would have quietly left both out of the file people verify against.
+# SHA256SUMS.txt is removed first, so `*` is exactly the published assets.
+shasum -a 256 -- * | sed 's|\./||' > SHA256SUMS.txt
 cat SHA256SUMS.txt
 gh release upload "$TAG" SHA256SUMS.txt --repo "$REPO" --clobber
 

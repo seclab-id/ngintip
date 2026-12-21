@@ -21,7 +21,7 @@
       items: [
         ['Search', 'The top box searches everything at once: host, path, method, status, MIME and notes, plus request/response bodies and WebSocket messages (full-text index). Body results are unioned in automatically as you type; press Enter to run the body search immediately.'],
         ['Viewer search', 'Inside the request or response viewer, click Search or press Cmd/Ctrl+F to find text in that message. Enter / Shift+Enter jump between matches.'],
-        ['Show all', 'Large bodies are shown up to 512 KB; click Show all to load the full body (bodies are stored in full).'],
+        ['Show all', 'Large bodies are shown up to 256 KB; click Show all to load the full body (bodies are stored in full, and Send/Copy actions always use the full body).'],
         ['Resizable panes', 'Drag the divider between the request and response panes; double-click it to reset.'],
         ['Sitemap', 'The Sitemap button opens a host > path tree; click a node to filter the table, or right-click it to add its host (or *.host) to the scope.'],
         ['Right-click a row', 'Send to Repeater, Send to Intruder, Copy URL, Copy as cURL, Capture image, highlight, or delete.'],

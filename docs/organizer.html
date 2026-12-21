@@ -77,6 +77,7 @@
           <a href="automation.html">Rules and Passive Scan</a>
           <a href="extensions.html">Extensions</a>
           <a href="mcp.html">MCP server</a>
+          <a href="cli.html">Command line</a>
           <p class="toc-title">Reference</p>
           <a href="tools.html">Decoder and Comparer</a>
           <a href="projects.html">Projects and Footprint</a>
@@ -95,6 +96,12 @@
   "Not measured" stays distinct from "measured zero", because a 204 really is zero bytes and a record that never ran is
   not. Re-run a saved request later and compare it against what you captured the first time, which is how you check
   whether a fix actually landed.
+</p>
+<p>
+  A record saved from History keeps the request as the pane shows it, which for a body over 256 KB means its start and a
+  line saying so. That is deliberate: the collection is rewritten whole on every edit, so a megabyte body would make
+  each later change slower, and the flow it came from is still in History as the complete copy. Sending the record to
+  Repeater drops that line rather than replaying it, so a partial record never puts the note on the wire as payload.
 </p>
 <p>The sort order of each table is remembered per project, so a collection opens the way you left it.</p>
         <nav class="pager" aria-label="Page">

@@ -3,6 +3,7 @@
   import MessageView from './MessageView.svelte';
   import SplitPane from './SplitPane.svelte';
   import ContextMenu from './ContextMenu.svelte';
+  import CaptureEditor from './CaptureEditor.svelte';
   import { store } from '../lib/store.svelte.js';
   import { splitMessage } from '../lib/message.js';
   import { toCurl } from '../lib/curl.js';
@@ -31,6 +32,13 @@
   // Right-click menus: attack tab, request template, result rows and the result's
   // request / response panes (instead of the webview's default Inspect menu).
   let menu = $state(null);
+
+  // Capture: the annotated evidence card, the same one History and Repeater open. The
+  // two refs are the result's request / response panes, so a capture can mirror the view
+  // each one is showing and where it is scrolled to rather than starting from the top.
+  let capture = $state(null);
+  let reqRef = $state();
+  let resRef = $state();
 
   // Inline tab rename (double-click a tab, or Rename from its menu). A collection
   // created from the tab follows the new name (see store.renameIntruderTab).
@@ -76,6 +84,59 @@
     };
   }
 
+  /**
+   * Capture image of one result: the same action, under the same label and in the same
+   * place in the menu, as History's and Repeater's.
+   *
+   * Two things this has to do that the other two do not. A stored row carries no bodies
+   * until it is opened, so it waits for the same lazy read the detail panes use instead
+   * of rendering an empty card; and it waits a tick after selecting the row, because the
+   * panes for the PREVIOUS result are still the mounted ones until Svelte has flushed,
+   * and their text is what `displayText()` would otherwise hand back.
+   *
+   * A row from a run too large to keep bodies for has nothing to capture at all. That
+   * says so rather than opening an editor over a blank card.
+   */
+  async function openResultCapture(r) {
+    tab.selected = r.n;
+    await store.loadIntruderResult(tab, r.n);
+    await tick();
+    // The same precedence the panes themselves use, so the card shows what the screen does.
+    // A row that failed carries its error where the response goes, as Repeater's capture
+    // does: for a request that never got an answer, the error IS the evidence. The pane
+    // shows it as a placeholder instead, which a card cannot do.
+    const reqRaw = r.requestFinal || r.requestRaw || '';
+    const resRaw = r.error ? String(r.error) : r.responseOriginal || r.responseRaw || '';
+    if (!reqRaw && !resRaw) {
+      store.notify(`Result #${r.n} was not kept in full (large run), so there is nothing to capture`, true);
+      return;
+    }
+    const label = `${tab.name} #${r.n}`;
+    let host = tab.target;
+    try {
+      host = new URL(tab.target).host;
+    } catch {
+      /* a target that will not parse is shown as typed */
+    }
+    capture = {
+      method: reqRaw.split('\n')[0].split(/\s+/)[0] || '',
+      host,
+      url: urlOf(reqRaw),
+      status: r.status,
+      durationMs: r.timeMs,
+      // The payload is what tells one result from another, so it belongs in the title.
+      title: r.payloads?.length ? `${label} - ${r.payloads.join(', ')}` : label,
+      // Raw text (for the Beautify toggles) + what the UI currently shows and how far it
+      // is scrolled (for Follow page scroll).
+      request: reqRaw,
+      response: resRaw,
+      requestView: reqRef?.displayText?.() || reqRaw,
+      responseView: resRef?.displayText?.() || resRaw,
+      reqFrac: reqRef?.visibleFraction?.() ?? null,
+      resFrac: resRef?.visibleFraction?.() ?? null,
+    };
+  }
+
   /** Menu for one attack result (a row, or its request / response pane). */
   function openResultMenu(r, x, y, pane = 'row') {
     tab.selected = r.n;
@@ -106,7 +167,13 @@
         { label: 'Send request to Comparer', disabled: !reqRaw, run: () => store.addToComparer(reqRaw, `${label} req`, 'req') },
       );
     }
-    items.push('separator', { label: 'Copy payload', disabled: !r.payloads?.length, run: () => store.copyText(r.payloads.join(', '), 'Payload') });
+    items.push(
+      'separator',
+      { label: 'Copy payload', disabled: !r.payloads?.length, run: () => store.copyText(r.payloads.join(', '), 'Payload') },
+      // Last in the menu, as in History and Repeater. Not disabled on an empty row: the
+      // bodies may simply not be fetched yet, and the handler waits for them.
+      { label: 'Capture image', run: () => openResultCapture(r) },
+    );
     menu = { x, y, items };
   }
 
@@ -716,6 +783,7 @@
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div style="display:contents" oncontextmenu={(e) => (e.preventDefault(), openResultMenu(selected, e.clientX, e.clientY, 'req'))}>
                 <MessageView
+                  bind:this={reqRef}
                   title="Request #{selected.n}"
                   raw={selected.requestFinal || selected.requestRaw || ''}
                   variants={reqVariants(selected)} side="req"
@@ -726,6 +794,7 @@
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div style="display:contents" oncontextmenu={(e) => (e.preventDefault(), openResultMenu(selected, e.clientX, e.clientY, 'res'))}>
                 <MessageView
+                  bind:this={resRef}
                   title="Response #{selected.n}"
                   raw={selected.error ? '' : selected.responseOriginal || selected.responseRaw}
                   variants={resVariants(selected)} side="res"
@@ -741,6 +810,10 @@
 
 {#if menu}
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
+{/if}
+
+{#if capture}
+  <CaptureEditor source={capture} onclose={() => (capture = null)} />
 {/if}
 
 <style>
@@ -967,7 +1040,8 @@
   .fields label.grow input {
     width: 100%;
   }
-  .fields .input.sm,
+  /* Only the payload-type select is short; the number fields in `.fields` carry no
+     `sm` class, and the half of this rule that reached for them was dead. */
   .set-head .input.sm {
     height: 24px;
   }

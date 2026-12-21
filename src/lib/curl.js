@@ -1,7 +1,14 @@
 // "Copy as cURL" for a raw request as shown in the viewers.
 import { splitMessage } from './message.js';
 
-/** POSIX shell single-quoting. */
+/** POSIX shell single-quoting.
+ *
+ *  Which shell this is for matters, because the app ships on Windows too. `sh`, `bash`,
+ *  `zsh` and PowerShell all treat `'...'` as a literal, so a copied command is inert
+ *  there. `cmd.exe` does not quote with single quotes at all and still splits on `&`,
+ *  `|` and `^`, so a command copied into `cmd` is only as safe as the traffic it came
+ *  from. Closing that needs either a second quoting style and a way to know where the
+ *  command is going, or a note in the UI; neither is here. */
 export function shellQuote(s) {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
@@ -26,7 +33,13 @@ export function toCurl(raw, origin) {
   const data = body.replace(/\n\n\[Intip: [^\n]*\]$/, '');
   const hasBody = data.length > 0 && !PLACEHOLDER.test(data.trim());
 
-  if (method !== (hasBody ? 'POST' : 'GET')) parts.push('-X', method);
+  // Quoted like everything else here, and for the same reason. The method comes off the
+  // request line of captured traffic, and RFC 7230 lets a token hold `` ` ``, `$`, `|`
+  // and `;`, so a page behind the proxy can choose it with one `fetch` and the operator
+  // pastes the result into a shell. `$IFS` even supplies the space the start line cannot
+  // contain. Same shape as GHSA-8gjv-9rx3-7232, one sink further along: there the shell
+  // was ours, here it is the operator's own.
+  if (method !== (hasBody ? 'POST' : 'GET')) parts.push('-X', shellQuote(method));
   if (headers.some((h) => /^accept-encoding:/i.test(h))) parts.push('--compressed');
   for (const h of headers) {
     if (!skip.test(h)) parts.push('-H', shellQuote(h.replace(/^([^:]+):\s*/, '$1: ')));

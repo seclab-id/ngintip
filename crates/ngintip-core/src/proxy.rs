@@ -9,7 +9,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex, OnceLock, RwLock},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Condvar, Mutex, OnceLock, RwLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -197,6 +197,11 @@ pub struct Ctx {
     /// GOAWAY): we speak HTTP/1.1 to them directly for a while instead of failing
     /// an h2 attempt on every request. Re-probed after the TTL (self-healing).
     h2_broken: RwLock<HashMap<String, Instant>>,
+    /// Captured messages ever handed to a background writer, and ever finished with.
+    /// Both only ever go up; a save waits for the second to reach the first. See
+    /// [`Ctx::flush_writes`].
+    queued: AtomicU64,
+    written: (Mutex<u64>, Condvar),
 }
 
 /// How long a host stays on the HTTP/1.1-only list after an h2 stream reset.
@@ -224,6 +229,8 @@ impl Ctx {
             render: crate::render::Bridge::default(),
             ws_repeater: std::sync::Arc::new(crate::wsrepeater::Sockets::default()),
             h2_broken: RwLock::new(HashMap::new()),
+            queued: AtomicU64::new(0),
+            written: (Mutex::new(0), Condvar::new()),
         })
     }
 
@@ -755,7 +762,7 @@ async fn forward(
             let processing = crate::raw::request_text_for_processing(&held);
             let ext = ctx.clone();
             let (h, p) = (host.clone(), path.clone());
-            tauri::async_runtime::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let processed = ext
                     .extensions
                     .transform(
@@ -791,7 +798,7 @@ async fn forward(
                         let ext = ctx.clone();
                         let (h, p) = (host.clone(), path.clone());
                         Some(
-                            tauri::async_runtime::spawn_blocking(move || {
+                            tokio::task::spawn_blocking(move || {
                                 let hc = crate::extensions::HookCtx { host: h, path: p, flow_id: Some(id), edited: true, ..Default::default() };
                                 ext.extensions
                                     .encode(crate::extensions::Phase::Request, user_edit.as_bytes(), crate::extensions::Surface::Interceptor, &hc)
@@ -872,7 +879,7 @@ async fn forward(
                     flow_id: Some(id),
                     ..Default::default()
                 };
-                tauri::async_runtime::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     ext.extensions.transform(crate::extensions::Phase::Request, cur.as_bytes(), crate::extensions::Surface::Proxy, &hc)
                 })
                     .await
@@ -1042,7 +1049,7 @@ async fn forward(
         let ws_host = flow.summary.host.clone();
         recorded.write(&ctx, STAGE_FINAL, flow);
         if let (Some(client), Some(server)) = (client_upgrade, head.extensions.remove::<OnUpgrade>()) {
-            tokio::spawn(ws::relay(client, server, id, ws_host, ctx.clone()));
+            tokio::spawn(ws::relay(client, server, id, gen, ws_host, ctx.clone()));
         }
         strip_hop_headers(&mut head.headers);
         keep_upgrade(&mut head.headers);
@@ -1130,7 +1137,7 @@ impl Buffered {
                 let processing = crate::raw::response_text_for_processing(&flow);
                 let ext = ctx.clone();
                 let (h, p) = (host.clone(), path.clone());
-                tauri::async_runtime::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     let processed = ext
                         .extensions
                         .transform(
@@ -1165,7 +1172,7 @@ impl Buffered {
                             let ext = ctx.clone();
                             let (h, p) = (host.clone(), path.clone());
                             Some(
-                                tauri::async_runtime::spawn_blocking(move || {
+                                tokio::task::spawn_blocking(move || {
                                     let hc = crate::extensions::HookCtx { host: h, path: p, flow_id: Some(fid), edited: true, ..Default::default() };
                                     ext.extensions
                                         .encode(crate::extensions::Phase::Response, user_edit.as_bytes(), crate::extensions::Surface::Interceptor, &hc)
@@ -1227,7 +1234,7 @@ impl Buffered {
                     flow_id: Some(flow.summary.id),
                     ..Default::default()
                 };
-                tauri::async_runtime::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     ext.extensions.transform(crate::extensions::Phase::Response, cur.as_bytes(), crate::extensions::Surface::Proxy, &hc)
                 })
                     .await
@@ -1441,6 +1448,60 @@ impl Ctx {
     /// the queue, commits flows in batches (one transaction per burst), and
     /// emits the UI event, so SQLite never blocks the proxy's async tasks and a
     /// flood of traffic does not mean a commit per request.
+    /// Note that `n` captured messages have been handed to a background writer, and that
+    /// the writer has finished with `n` of them. Every queue that persists capture off
+    /// the calling thread registers here, so [`Ctx::flush_writes`] can tell whether the
+    /// project on disk is behind what has already been seen.
+    ///
+    /// Register at the point the message goes INTO the queue, not where it comes out. A
+    /// counter kept around the write itself only ever sees the one message being written
+    /// and reports an empty pipe while the queue behind it is full.
+    pub fn note_queued(&self, n: u64) {
+        self.queued.fetch_add(n, Ordering::SeqCst);
+    }
+
+    pub fn note_written(&self, n: u64) {
+        let mut done = self.written.0.lock().unwrap();
+        *done += n;
+        self.written.1.notify_all();
+    }
+
+    /// Wait, up to `timeout`, for everything captured BEFORE this call to reach the
+    /// database. Returns how much of it had not, which is 0 on success.
+    ///
+    /// Capture is asynchronous on purpose: SQLite must never block a proxy task, so a
+    /// finished flow is queued and a writer thread commits it in batches. The cost of
+    /// that is a window in which a flow exists but its row does not, and a project is
+    /// saved by snapshotting the database (`VACUUM INTO`), which can only see rows.
+    /// Saving in that window writes a project missing the newest capture, and for a
+    /// terminal run, which deletes its working copy on the way out, the file is then the
+    /// only copy: the evidence is gone with nothing said. A request answered a moment
+    /// before Ctrl-C is exactly the traffic most likely to be in the queue.
+    ///
+    /// Two monotonic totals rather than one count of what is outstanding, because "the
+    /// queue is empty" is a condition traffic can keep false forever. Under a crawl the
+    /// proxy is faster than the single writer, so a wait for an empty queue would burn
+    /// its whole timeout on every save and then report a backlog that the snapshot very
+    /// likely contains. A target read once at entry terminates, and what it reports is
+    /// what was actually missed.
+    ///
+    /// Bounded rather than unconditional. A writer wedged on a locked database must not
+    /// turn a save into a hang, and a save that is a little behind beats no save at all,
+    /// so the caller is told what it is missing instead of waiting forever.
+    pub fn flush_writes(&self, timeout: Duration) -> u64 {
+        let target = self.queued.load(Ordering::SeqCst);
+        let deadline = Instant::now() + timeout;
+        let mut done = self.written.0.lock().unwrap();
+        while *done < target {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return target - *done;
+            };
+            let (next, _) = self.written.1.wait_timeout(done, left).unwrap();
+            done = next;
+        }
+        0
+    }
+
     pub(crate) fn record_flow(self: &Arc<Self>, flow: Flow) {
         let tx = self.writer.get_or_init(|| {
             // Each flow travels with the store generation it was captured under.
@@ -1459,6 +1520,14 @@ impl Ctx {
                     // generation each flow was captured under and each group is written
                     // against its own. Nothing is attributed to the wrong project, and
                     // nothing that could still be saved is thrown away.
+                    // Counted off for the WHOLE batch, before it is split, and from a
+                    // guard so it happens however this block ends. Per group it was
+                    // wrong in a way that only shows up later: a panic in the middle of
+                    // a batch that straddles a project switch (a poisoned db mutex is
+                    // enough) unwinds with the remaining groups still in `tail`, which
+                    // nothing accounts for, and every save from then on waits out its
+                    // whole timeout reporting a backlog that no longer exists.
+                    let _done = FlushGuard::new(&ctx, batch.len() as u64);
                     let mut rest = batch;
                     while !rest.is_empty() {
                         let gen = rest[0].0;
@@ -1488,9 +1557,130 @@ impl Ctx {
             });
             tx
         });
+        self.note_queued(1);
         if tx.send((flow.gen, flow)).is_err() {
+            // Nothing will ever come off the queue for it, so it has to be accounted for
+            // here or every later save would wait out its whole timeout.
+            self.note_written(1);
             self.log_error("store", "the flow writer thread is gone; this flow was not saved");
         }
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+    use crate::store::Flow;
+    use http::{HeaderMap, Method, Uri, Version};
+
+    fn ctx_in(dir: &std::path::Path) -> Arc<Ctx> {
+        std::fs::create_dir_all(dir).unwrap();
+        Arc::new(crate::e2e::test_ctx(dir))
+    }
+
+    /// The wiring, not the primitive. `flush_writes` having the right semantics says
+    /// nothing about whether the queue that actually carries capture registers with it,
+    /// and that half had no test: the guard, the `note_queued` at the send, and the
+    /// compensating one on a failed send could all be deleted without a red test.
+    ///
+    /// Enough flows that the writer cannot possibly have finished (each one is indexed
+    /// into FTS as it lands), so without the registration the flush returns at once and
+    /// the rows are not there yet.
+    #[test]
+    fn what_record_flow_queues_is_what_a_flush_waits_for() {
+        let dir = std::env::temp_dir().join(format!("ngintip-flushwire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = ctx_in(&dir);
+
+        const N: u64 = 2000;
+        for i in 0..N {
+            let uri: Uri = format!("http://flush.example/{i}").parse().unwrap();
+            let (id, gen) = ctx.store.next_id_at();
+            let mut f = Flow::request(id, &Method::GET, &uri, Version::HTTP_11, &HeaderMap::new(), Bytes::new());
+            f.gen = gen;
+            ctx.record_flow(f);
+        }
+
+        assert_eq!(ctx.flush_writes(Duration::from_secs(30)), 0, "the writer never caught up");
+        assert_eq!(
+            ctx.store.stats().unwrap().flows,
+            N,
+            "the flush came back with rows still unwritten",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A flow the writer will never see must not leave a save waiting for it forever.
+    /// The compensating `note_written` on a failed send is easy to drop and impossible to
+    /// notice: the count only goes wrong, never loudly.
+    #[test]
+    fn a_flow_the_writer_can_never_take_does_not_wedge_a_later_flush() {
+        let dir = std::env::temp_dir().join(format!("ngintip-flushgone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = ctx_in(&dir);
+
+        // Stand in for the writer being gone: queued with nothing that will ever take it.
+        ctx.note_queued(5);
+        let started = Instant::now();
+        assert_eq!(ctx.flush_writes(Duration::from_millis(150)), 5, "it did not report what it missed");
+        assert!(started.elapsed() < Duration::from_secs(2), "it waited past its own deadline");
+
+        // And once accounted for, a flush is instant again rather than permanently behind.
+        ctx.note_written(5);
+        assert_eq!(ctx.flush_writes(Duration::from_millis(50)), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Traffic arriving during the wait must not keep it going forever. The target is
+    /// read once at entry, so a crawl that outruns the writer cannot turn every save into
+    /// a ten second stall followed by a warning about a backlog the snapshot contains.
+    #[test]
+    fn capture_that_arrives_during_the_wait_does_not_extend_it() {
+        let dir = std::env::temp_dir().join(format!("ngintip-flushmoving-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = ctx_in(&dir);
+
+        ctx.note_queued(1);
+        let feeder = {
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                // Settles the first one, then keeps the queue permanently non-empty.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                ctx.note_written(1);
+                for _ in 0..200 {
+                    ctx.note_queued(1);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            })
+        };
+
+        let started = Instant::now();
+        let missed = ctx.flush_writes(Duration::from_secs(5));
+        let waited = started.elapsed();
+        feeder.join().unwrap();
+
+        assert_eq!(missed, 0, "it reported a backlog made entirely of traffic that arrived after it started");
+        assert!(waited < Duration::from_secs(2), "it waited for traffic that arrived after it started: {waited:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Accounts for `n` queued messages when it goes out of scope, so a panic inside a writer
+/// cannot leave a save waiting for messages nobody is going to write.
+pub(crate) struct FlushGuard<'a> {
+    ctx: &'a Arc<Ctx>,
+    n: u64,
+}
+
+impl<'a> FlushGuard<'a> {
+    pub(crate) fn new(ctx: &'a Arc<Ctx>, n: u64) -> Self {
+        Self { ctx, n }
+    }
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.note_written(self.n);
     }
 }
 

@@ -26,7 +26,7 @@ case "${1:-dev}" in
     ;;
   build)
     npm run tauri build
-    echo "✓ Hasil bundle: src-tauri/target/release/bundle/"
+    echo "✓ Hasil bundle: target/release/bundle/"
     ;;
   *)
     echo "Pakai: ./run.sh [dev|build]" >&2

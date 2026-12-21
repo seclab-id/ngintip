@@ -12,6 +12,11 @@ pub const NAME: &str = "Ngintip";
 /// Lowercase identifier used for file base names and temp files.
 pub const ID: &str = "ngintip";
 
+/// Bundle identifier, which is also the name of the data directory both front ends
+/// read. It must match `tauri.conf.json`: if the window and the terminal ever disagree
+/// about this string they get different CAs, and the user is asked to trust two roots.
+pub const BUNDLE_ID: &str = "dev.intip.proxy";
+
 /// Project file extension, without the leading dot (e.g. `project.ngintip`).
 pub const PROJECT_EXT: &str = "ngintip";
 

@@ -199,6 +199,131 @@ describe('markdown: formatting', () => {
     }
   });
 
+  // The hang this guards against was not an expensive render, it was no progress at all:
+  // one line that `startsBlock` called a block opener and no branch would consume left
+  // the index where it was, forever, while the output array grew. A note is rendered as
+  // it is typed and again when a project is opened, so one such line in a pasted response
+  // body took the window with it. Each of these is a fence whose info string the fence
+  // branch used to reject: text out of live traffic, not a crafted payload.
+  //
+  // Three things keep these from hanging, and they are worth telling apart.
+  //
+  // `startsBlock` and the fence branch now share ONE pattern, so they cannot disagree
+  // about whether a line opens a block; replacing it with the old narrower one fails this
+  // file (in the language test below) rather than wedging the runner, which was checked.
+  // Behind that, the guard in the paragraph branch cannot leave the index where it found
+  // it. Behind THAT, the backstop at the top of the loop consumes a line that came back
+  // round untouched, so a branch that drifts the same way later renders a note oddly
+  // instead of freezing the window.
+  //
+  // The last two are NOT testable from in here: a synchronous loop never yields, so
+  // vitest's timeout never gets a turn and the run hangs instead of failing. They were
+  // verified in a separate process with a hard kill, by putting both 0.5.0 mistakes back
+  // (the loose `startsBlock`, the strict fence branch) and deleting the paragraph guard:
+  // on the note below that build hangs until the heap dies without the backstop, and with
+  // it returns `<p>x</p><p></p><p>```js title</p>` in a millisecond. One empty paragraph
+  // is the whole cost of the net.
+  //
+  // These cases stay as the record of the text that used to reach it: response bodies,
+  // not crafted payloads.
+  it('always consumes the line it was handed', () => {
+    const lines = [
+      // Reported against 0.5.0, where this froze the window on the first Preview click:
+      // the output of `print("x\n```js title")`, pasted into a note and saved.
+      ['```js title', 'fence'],
+      ['```hello world', 'fence'],
+      ['```<?php', 'fence'],
+      ['```json schema=1', 'fence'],
+      ['``` {highlight: [1,2]}', 'fence'],
+      ['~~~x y', 'fence'],
+      ['~~~ not a language either', 'fence'],
+      ['```c++ and more', 'fence'],
+      // The one that is NOT a fence, and should not be: CommonMark forbids a backtick in
+      // a backtick fence's info string, so this is a paragraph holding an inline code
+      // span. It is in this list because it is the line the hang was verified on.
+      ['```a`b', 'text'],
+    ];
+    for (const [line, shape] of lines) {
+      // Not `not.toThrow`: `renderMarkdown` catches, so that would pass on a renderer that
+      // threw on every one of these. The fallback has a class of its own precisely so this
+      // file can tell the two apart.
+      expect(md(line), line).not.toContain('md-raw');
+      const around = md(`before\n${line}\nafter`);
+      expect(around, line).not.toContain('md-raw');
+      if (shape === 'fence') expect(around, line).toContain('<pre class="md-pre">');
+      else expect(around, line).toContain('<code>');
+      // And the text is still there, rather than swallowed to make the loop move on.
+      expect(around, line).toContain('after');
+    }
+  });
+
+  // Reported against 0.5.0: pasted into a note, saved, and the first Preview click froze
+  // the window. Kept as the whole note rather than only the line, because the report's own
+  // steps are the thing that has to stop happening.
+  it('renders the note from the freeze report', () => {
+    const html = md('x\n```js title');
+    expect(html).toContain('<p>x</p>');
+    expect(html).toContain('class="md-lang-js"');
+  });
+
+  // Same ending as the hang above, by a different route, and found by fuzzing for it.
+  // A list whose FIRST item is indented and whose next one is not closed every open level,
+  // left the stack empty, and the line after read `.tag` off `undefined`. The throw lands
+  // in the `$derived` that renders the preview, with no boundary around it, so it takes
+  // the Organizer pane rather than the one note. Two spaces in front of a bullet is what a
+  // list pasted out of a response body looks like, so this was not exotic: 1870 of the
+  // fuzz corpus's notes reached it.
+  it('keeps list markup balanced however the indentation jumps', () => {
+    const cases = [
+      '  - a\n- b', // was: TypeError: Cannot read properties of undefined (reading 'tag')
+      '  1. a\n2. b',
+      '\t- a\n- b',
+      '   * x\n* y',
+      '  - a\n  - b\n- c',
+      '  - a\n1. b', // and with the marker changing at the same time
+      '    - deep\n  - less\n- none',
+      '- a\n  - b\n- c', // the ordinary case, which must still nest
+      '  - a\n\n  - b\n- c',
+    ];
+    for (const src of cases) {
+      const html = md(src);
+      // `renderMarkdown` catches, so a throw here no longer surfaces as one: it surfaces
+      // as the plain-text fallback. Checking for real list markup is therefore how this
+      // file still sees a crash at all, and it is why the fallback carries a class of its
+      // own. Asserting `not.toThrow` would pass with the bug back in; this was checked.
+      expect(html, src).not.toContain('md-raw');
+      expect(html, src).toMatch(/<(?:ul|ol)>/);
+      // Balanced AND correctly ordered: walk the tags this renderer emits and check every
+      // close matches the innermost open one. A crash is not the only bad end here; a
+      // stray `</ul>` would escape into the pane's own markup through `{@html}`.
+      const open = [];
+      for (const [, slash, tag] of html.matchAll(/<(\/?)(ul|ol|li|blockquote|pre)\b[^>]*>/g)) {
+        if (slash) expect(open.pop(), `${src} -> ${html}`).toBe(tag);
+        else open.push(tag);
+      }
+      expect(open, `${src} -> ${html}`).toEqual([]);
+      // And no item was dropped to make the structure work out.
+      for (const word of src.match(/[a-z]+/g) ?? []) expect(html, src).toContain(word);
+    }
+  });
+
+  it('takes the language from the first word of the info string, and only when it is one', () => {
+    expect(md('```js\nx\n```')).toContain('class="md-lang-js"');
+    expect(md('```JSON\nx\n```')).toContain('class="md-lang-json"');
+    expect(md('```c#\nx\n```')).toContain('class="md-lang-c#"');
+    // One word, so a class attribute never turns into several classes. `hello` is a
+    // perfectly good word, so ```` ```hello world ```` does get `md-lang-hello`, the same
+    // way ```` ```js extra stuff ```` gets `md-lang-js`.
+    expect(md('```js extra stuff\nx\n```')).toContain('class="md-lang-js"');
+    expect(md('```hello world\nx\n```')).toContain('class="md-lang-hello"');
+    // A first word that is not class-shaped names no language at all.
+    expect(md('``` {highlight: [1,2]}\nx\n```')).not.toContain('md-lang-');
+    expect(md('```"><script>\nx\n```')).not.toContain('md-lang-');
+    expect(md('```"><script>\nx\n```')).not.toContain('<script>');
+    // Still a code block whichever way the info string went.
+    expect(md('``` {highlight: [1,2]}\nx\n```')).toContain('<pre class="md-pre">');
+  });
+
   it('caps blockquote nesting instead of recursing per level', () => {
     const html = md(`${'>'.repeat(20)} deep`);
     const depth = (html.match(/<blockquote>/g) ?? []).length;

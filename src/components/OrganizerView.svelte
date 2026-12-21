@@ -11,7 +11,7 @@
   import { HIGHLIGHTS } from '../lib/colors.js';
   import { fmtDateTime, fmtSize, statusClass } from '../lib/format.js';
   import { SAVED_COLUMNS, savedRows, notesView, notePreview } from '../lib/organizer.js';
-  import { splitMessage } from '../lib/message.js';
+  import { splitMessage, stripTruncation } from '../lib/message.js';
   import { toCurl } from '../lib/curl.js';
   import { loadColumnWidths, saveColumnWidths, columnTemplate, clampCol } from '../lib/colwidth.js';
   import MarkdownView from './MarkdownView.svelte';
@@ -309,7 +309,10 @@
         { label: 'Send to Comparer', run: () => store.addToComparer(raw, `${itemTitle(selected)} req`, 'req') },
         'separator',
         { label: 'Copy URL', run: () => store.copyText(itemUrl(selected), 'URL') },
-        { label: 'Copy as cURL', run: () => store.copyText(toCurl(raw, selected.target), 'cURL command') },
+        // A cURL command is meant to run, so it gets the request without the truncation
+        // note the pane shows; the two copies below are "what I am looking at", where
+        // the note is the pane telling the reader this body is only part of one.
+        { label: 'Copy as cURL', run: () => store.copyText(toCurl(stripTruncation(raw), selected.target), 'cURL command') },
         { label: 'Copy request body', disabled: !body, run: () => store.copyText(body, 'Request body') },
         { label: 'Copy raw request', run: () => store.copyText(raw, 'Request') },
       ],

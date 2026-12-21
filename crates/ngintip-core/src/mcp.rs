@@ -233,13 +233,20 @@ async fn route(req: Request<Incoming>, ctx: Arc<Ctx>, docs_path: Arc<String>) ->
     text_res(StatusCode::NOT_FOUND, "text/plain", Bytes::from_static(b"not found"))
 }
 
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+pub fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 /// Dispatch one JSON-RPC message or a batch. Returns None for notification-only
 /// input (nothing to send back).
-async fn handle_rpc(ctx: &Arc<Ctx>, value: Value) -> Option<Value> {
+/// One JSON-RPC message (or a batch) in, one answer out, with no transport anywhere in
+/// the signature.
+///
+/// This is the whole protocol. [`serve`] is HTTP wrapped around it, and the CLI's stdio
+/// transport is a read/write loop around it: no port, so no `Origin` to check, no token
+/// to leak and nothing for a browser tab to reach. `None` means the message was a
+/// notification and JSON-RPC says not to answer it.
+pub async fn handle_rpc(ctx: &Arc<Ctx>, value: Value) -> Option<Value> {
     if let Value::Array(items) = value {
         let mut out = Vec::new();
         for item in items {
@@ -316,6 +323,40 @@ fn arg_int(a: &Value, k: &str, d: u64) -> Result<u64, String> {
         }
         Some(v) => Err(format!("{k} must be a whole number, not {v}")),
     }
+}
+
+/// Largest `offset` into a body this tool will accept.
+///
+/// `offset` is added to `maxBytes` and handed to the decoder as "inflate up to this
+/// much", so an unbounded offset is an unbounded decompression request from an argument
+/// an agent chooses. One value, `18446744073709551615`, used to end the process outright.
+///
+/// The number is the capture storage ceiling, which is the right order of magnitude and
+/// not a proof of anything: it bounds a STORED body, and `offset` addresses the DECODED
+/// one. So two things are true and worth saying rather than implying otherwise. A body
+/// that genuinely decodes past this cannot be paged past this point, which is a real
+/// limit on bodies under gzip or zstd; `view=full` is the way to get all of such a body.
+/// And the amplification is reduced rather than removed: one call can still ask the
+/// decoder for 256 MiB out of a small stored blob, so a few at once are still a memory
+/// event. Capping what a stored body may expand to at all is the fix for that, on the
+/// decode path rather than in this argument, and it is not done here.
+const OFFSET_MAX: usize = crate::body::STORE_LIMIT;
+
+/// `offset` for the body-paging tools, refused rather than clamped when it is out of
+/// range. Clamping would answer with bytes from somewhere else than the caller asked for;
+/// the rest of this file refuses out-of-range arguments for the same reason (see
+/// `arg_enum`). Also keeps the `as usize` cast honest on a 32-bit target, where it would
+/// otherwise truncate a large offset into a small one and read the wrong part of the body
+/// while reporting the offset it was given.
+fn body_offset(a: &Value) -> Result<usize, String> {
+    let n = arg_int(a, "offset", 0)?;
+    if n > OFFSET_MAX as u64 {
+        return Err(format!(
+            "offset must be at most {OFFSET_MAX} ({} MB, the most of one body capture stores); got {n}. For a body that decodes past that, read it with view=full rather than paging.",
+            OFFSET_MAX / (1024 * 1024)
+        ));
+    }
+    Ok(n as usize)
 }
 
 /// A string argument restricted to a fixed set. An unknown value is refused rather than
@@ -847,7 +888,7 @@ fn history_get(ctx: &Arc<Ctx>, a: &Value) -> Result<String, String> {
     }
     let ceiling = if b64 { B64_MAX } else { BODY_MAX };
     let max = arg_int(a, "maxBytes", if b64 { B64_MAX } else { BODY_PREVIEW } as u64)?.clamp(1, ceiling as u64) as usize;
-    let offset = arg_int(a, "offset", 0)? as usize;
+    let offset = body_offset(a)?;
     if offset > 0 && side == "both" {
         return Err("offset addresses one body; pass side=request or side=response with it".into());
     }
@@ -905,7 +946,7 @@ fn history_get(ctx: &Arc<Ctx>, a: &Value) -> Result<String, String> {
         }
         None
     } else {
-        Some(crate::commands::flow_variants(ctx, &flow))
+        Some(crate::repeater::flow_variants(ctx, &flow))
     };
 
     let add = |out: &mut Value, key: &str, s: Side| {
@@ -1247,14 +1288,14 @@ fn scope_set(ctx: &Arc<Ctx>, a: &Value) -> Result<String, String> {
     ctx.scope.set(patterns);
     let normalized = ctx.scope.get(); // trimmed, lowercased, deduped
     let value = serde_json::to_value(&normalized).map_err(|e| e.to_string())?;
-    if !ctx.store.put_setting_at(crate::commands::SCOPE_KEY, &value, gen).map_err(|e| e.to_string())? {
+    if !ctx.store.put_setting_at(crate::session::SCOPE_KEY, &value, gen).map_err(|e| e.to_string())? {
         // Put the live scope back to the one belonging to the project that IS open.
-        if let Ok(list) = ctx.store.get_list(crate::commands::SCOPE_KEY) {
+        if let Ok(list) = ctx.store.get_list(crate::session::SCOPE_KEY) {
             ctx.scope.set(list);
         }
         return Err("the project changed while this scope was being applied; nothing was saved".into());
     }
-    ctx.events.emit(crate::proxy::SETTING_EVENT, &json!({ "key": crate::commands::SCOPE_KEY }));
+    ctx.events.emit(crate::proxy::SETTING_EVENT, &json!({ "key": crate::session::SCOPE_KEY }));
     ok_json(json!({ "patterns": normalized, "allInScope": normalized.is_empty() }))
 }
 
@@ -1277,7 +1318,10 @@ fn resolve_request(ctx: &Arc<Ctx>, a: &Value) -> Result<(String, String), String
     if let Some(id) = a.get("flowId").and_then(|v| v.as_u64()) {
         let flow = ctx.store.get(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no flow {id}"))?;
         let target = format!("{}://{}", flow.summary.scheme, flow.summary.host);
-        return Ok((target, raw::request_text_full(&flow)));
+        // The processing renderer, not the viewer's: this text is about to be sent. A
+        // body that capture cut short carries a note in the full VIEW, and replaying
+        // that view would put the note on the wire as the body's last bytes.
+        return Ok((target, raw::request_text_for_processing(&flow)));
     }
     let raw = arg_str(a, "raw");
     if raw.trim().is_empty() {
@@ -1289,7 +1333,7 @@ fn resolve_request(ctx: &Arc<Ctx>, a: &Value) -> Result<(String, String), String
 async fn repeater_send(ctx: &Arc<Ctx>, a: &Value) -> Result<String, String> {
     let (target, raw) = resolve_request(ctx, a)?;
     let tab = arg_u64(a, "tab", 9001);
-    let res = crate::commands::send_recorded(ctx, Some(tab), &target, &raw, true).await?;
+    let res = crate::repeater::send_recorded(ctx, Some(tab), &target, &raw, true).await?;
     let (preview, cut) = clip(&res.response_raw, RESP_PREVIEW);
     let mut out = json!({
         "tab": tab,
@@ -1335,7 +1379,7 @@ async fn send_many(ctx: &Arc<Ctx>, tab: u64, target: &str, raw: &str, count: usi
         let (ctx, target, raw) = (ctx.clone(), target.to_string(), raw.to_string());
         async move {
             let started = Instant::now();
-            match crate::commands::send_recorded(&ctx, Some(tab), &target, &raw, true).await {
+            match crate::repeater::send_recorded(&ctx, Some(tab), &target, &raw, true).await {
                 Ok(r) => json!({ "i": i, "flowId": r.flow_id, "status": r.status, "length": r.length, "durationMs": r.duration_ms }),
                 Err(e) => json!({ "i": i, "error": e, "elapsedMs": started.elapsed().as_millis() as u64 }),
             }
@@ -1415,7 +1459,7 @@ async fn repeater_send_group(ctx: &Arc<Ctx>, a: &Value) -> Result<String, String
     let run = |(id, target, raw): (u64, String, String)| {
         let ctx = ctx.clone();
         async move {
-            match crate::commands::send_recorded(&ctx, Some(id), &target, &raw, true).await {
+            match crate::repeater::send_recorded(&ctx, Some(id), &target, &raw, true).await {
                 Ok(r) => json!({ "tab": id, "flowId": r.flow_id, "status": r.status, "length": r.length, "durationMs": r.duration_ms }),
                 Err(e) => json!({ "tab": id, "error": e }),
             }
@@ -1585,7 +1629,7 @@ async fn intruder_run(ctx: &Arc<Ctx>, a: &Value) -> Result<String, String> {
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
             let started = Instant::now();
-            match crate::commands::send_recorded(&ctx, None, &target, &raw, true).await {
+            match crate::repeater::send_recorded(&ctx, None, &target, &raw, true).await {
                 Ok(r) => json!({ "n": n, "payloads": payloads, "flowId": r.flow_id, "status": r.status, "length": r.length, "timeMs": r.duration_ms }),
                 Err(e) => json!({ "n": n, "payloads": payloads, "error": e, "timeMs": started.elapsed().as_millis() as u64 }),
             }
@@ -2367,7 +2411,7 @@ fn proxy_status(ctx: &Arc<Ctx>) -> Result<String, String> {
     // model that is not running on this machine.
     let listeners: Vec<Value> = addrs
         .iter()
-        .map(|a| json!({ "port": a.port(), "exposure": crate::commands::exposure_of_addr(a) }))
+        .map(|a| json!({ "port": a.port(), "exposure": crate::net::exposure_of_addr(a) }))
         .collect();
 
     let stats = ctx.store.stats().map_err(|e| e.to_string())?;
@@ -2434,7 +2478,7 @@ fn proxy_status(ctx: &Arc<Ctx>) -> Result<String, String> {
 
 // ---- tool schemas & docs ----------------------------------------------------
 
-fn tool_defs() -> Value {
+pub fn tool_defs() -> Value {
     let obj = |props: Value, required: Value| json!({ "type": "object", "properties": props, "required": required });
     json!([
         { "name": "history_list", "description": "List captured HTTP flows (newest first). Filter by method, host substring, status, a 'contains' match on method+host+path, or inScope (only hosts in the target scope; default false = everything). Pages with a cursor, not an index: when `hasMore` is true, pass the returned `nextBeforeId` back as `beforeId` for the next page. `offset` is refused, because an index over a live capture silently re-reads and skips rows. `total` is the matching rows right now and drifts as capture continues; `newestId` shows it moving.",
@@ -3608,7 +3652,7 @@ mod tests {
         assert!(set.contains("*.example.com"), "{set}");
         assert!(!set.contains("Example"), "normalized (lowercased/deduped): {set}");
         assert_eq!(c.scope.get(), vec!["*.example.com"], "applied to the live scope");
-        assert_eq!(c.store.get_list(crate::commands::SCOPE_KEY).unwrap(), vec!["*.example.com"], "persisted to the project");
+        assert_eq!(c.store.get_list(crate::session::SCOPE_KEY).unwrap(), vec!["*.example.com"], "persisted to the project");
         assert!(call_tool(&c, "scope_set", &json!({})).await.is_err(), "patterns required");
 
         let got = call_tool(&c, "scope_get", &json!({})).await.unwrap();
@@ -4155,6 +4199,50 @@ mod tests {
             ids.push(c.store.push(f).unwrap().id);
         }
         ids
+    }
+
+    /// `offset: 18446744073709551615` on a flow that exists used to end the process:
+    /// `offset + maxBytes` became the decoder's "inflate up to this much", and the add
+    /// overflowed inside `decode_body_capped`. The panic took the whole server down, so
+    /// the message after it was never answered, which is why this goes through
+    /// `handle_rpc` twice rather than calling the tool directly: the second answer is the
+    /// proof that the first did not kill anything. Release builds wrapped to 0 instead
+    /// and asked the decoder for everything, with no ceiling, from one argument.
+    #[tokio::test]
+    async fn an_enormous_offset_is_refused_and_leaves_the_server_answering() {
+        let c = ctx();
+        let ids = seed_flows(&c, 1, b"{\"a\":1}");
+        let id = ids[0];
+
+        for offset in [u64::MAX, u64::MAX - 1, (OFFSET_MAX as u64) + 1, 1 << 60] {
+            let call = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "history_get", "arguments": {"id": id, "side": "response", "part": "body", "offset": offset}},
+            });
+            let answer = handle_rpc(&c, call).await.expect("the server did not answer at all");
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap_or_default();
+            assert!(
+                answer["result"]["isError"].as_bool().unwrap_or(false),
+                "offset {offset} was accepted: {answer}",
+            );
+            assert!(text.contains("offset must be at most"), "offset {offset} got a different error: {text}");
+
+            // Still alive and still serving, which a panic would have made impossible.
+            let after = handle_rpc(&c, json!({"jsonrpc":"2.0","id":2,"method":"initialize"})).await;
+            assert!(after.is_some(), "the server stopped answering after offset {offset}");
+        }
+
+        // The ordinary case still pages, so the bound is not simply refusing everything.
+        let ok = handle_rpc(
+            &c,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "history_get", "arguments": {"id": id, "side": "response", "part": "body", "offset": 2, "maxBytes": 3}},
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!ok["result"]["isError"].as_bool().unwrap_or(false), "a reasonable offset was refused: {ok}");
     }
 
     /// Paging a live capture by index silently re-reads and skips rows, so these lists

@@ -1,7 +1,7 @@
 {
   "name": "ngintip",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
-    "docs:nav": "node scripts/docs-nav.mjs"
+    "docs:nav": "node scripts/docs-nav.mjs",
+    "fuzz:text": "node scripts/text-fuzz.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.1",

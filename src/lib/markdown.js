@@ -131,11 +131,23 @@ function alignments(delim) {
   return cells(delim).map((c) => (/^:-+:$/.test(c) ? 'c' : /-+:$/.test(c) ? 'r' : /^:-+/.test(c) ? 'l' : ''));
 }
 
+/** A fenced code block's opening line: the marks, then the info string.
+ *
+ *  ONE pattern, used both by the branch that consumes a fence and by `startsBlock`,
+ *  which decides whether a line interrupts a paragraph. They used to be two patterns and
+ *  the whole class of bug here is them disagreeing: a line one called a block opener and
+ *  the other would not consume was taken by no branch at all, the index stood still, and
+ *  the renderer spun forever on a note the operator was in the middle of typing. Keeping
+ *  them as one expression is what makes that impossible, rather than remembering to edit
+ *  two places. CommonMark's rules: up to three spaces of indent, a backtick fence may not
+ *  have a backtick in its info string, a tilde fence may have anything. */
+const FENCE = /^\s*(?:(```+)\s*([^`]*)|(~~~+)\s*(.*))$/;
+
 /** True when `line` starts a block that must interrupt an open paragraph. */
 function startsBlock(line) {
   return (
     line.trim() === '' ||
-    /^(```|~~~)/.test(line) ||
+    FENCE.test(line) ||
     /^#{1,6}\s/.test(line) ||
     /^\s*>/.test(line) ||
     /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line) ||
@@ -174,7 +186,13 @@ function renderList(lines, from) {
       stack.push({ indent, tag });
       out.push(`<${tag}>`);
     } else {
-      close(indent);
+      // Never close past the outermost open list. A note whose FIRST item is indented and
+      // whose next one is not (`  - a` then `- b`, which is what a list pasted out of a
+      // response body looks like) would otherwise pop every level, leave the stack empty,
+      // and the next line read `.tag` off `undefined`: a throw inside the `$derived` that
+      // renders the preview, which takes the pane down rather than the note. Clamping
+      // keeps the two items in one list, which is what the indentation meant anyway.
+      close(Math.max(indent, stack[0].indent));
       const top = stack[stack.length - 1];
       if (top.tag !== tag) {
         out.push('</li>', `</${top.tag}>`, `<${tag}>`);
@@ -207,9 +225,21 @@ const MAX_QUOTE_DEPTH = 8;
  * Render a markdown subset to HTML that is safe to inject: headings, fenced and inline
  * code, bold / italic / strikethrough, links (safe schemes only), nested and task
  * lists, blockquotes, tables and rules. Anything else stays as the text it is.
+ *
+ * A note is rendered as it is typed and again whenever one is opened, inside a `$derived`
+ * with no boundary around it, so anything this throws takes the Organizer pane with it
+ * rather than spoiling one note. Twice now a line of ordinary pasted text has done that.
+ * The fallback is the same one an oversized note already gets: the text, preformatted,
+ * every character of it escaped. A note holds evidence, so showing it unstyled beats
+ * showing nothing, and the suite still asserts real markup for real markdown, which is
+ * what keeps this from quietly becoming the normal path.
  */
 export function renderMarkdown(src) {
-  return render(src, 0);
+  try {
+    return render(src, 0);
+  } catch {
+    return `<pre class="md-raw">${esc(String(src ?? ''))}</pre>`;
+  }
 }
 
 function render(src, depth) {
@@ -222,8 +252,23 @@ function render(src, depth) {
   const lines = text.split('\n');
   const out = [];
   let i = 0;
+  let prev = -1;
 
   while (i < lines.length) {
+    // Backstop for the whole loop: every branch below is supposed to consume at least the
+    // line it was handed, and when one does not, the index stands still and this spins
+    // forever while `out` grows, which is a frozen window and then a dead one. A hang is
+    // the one failure no test here can catch (a synchronous loop never yields, so the
+    // runner hangs with it instead of failing), so it is worth three lines to make it
+    // impossible by construction rather than by every future branch remembering. The
+    // paragraph branch has its own guard because it can give a better answer than this
+    // one; this is for the other six.
+    if (i === prev) {
+      out.push(`<p>${inline(lines[i++])}</p>`);
+      continue;
+    }
+    prev = i;
+
     const line = lines[i];
 
     if (line.trim() === '') {
@@ -232,14 +277,22 @@ function render(src, depth) {
     }
 
     // Fenced code. Unterminated fences run to the end rather than dropping the text.
-    const fence = /^\s*(```+|~~~+)\s*([\w+#.-]*)\s*$/.exec(line);
+    // `FENCE` is the same expression `startsBlock` uses; see there for why that matters.
+    const fence = FENCE.exec(line);
     if (fence) {
-      const close = new RegExp(`^\\s*${fence[1][0] === '`' ? '`' : '~'}{${fence[1].length},}\\s*$`);
+      const marks = fence[1] ?? fence[3];
+      const info = (fence[2] ?? fence[4]).trim();
+      const close = new RegExp(`^\\s*${marks[0] === '`' ? '`' : '~'}{${marks.length},}\\s*$`);
       const body = [];
       i++;
       while (i < lines.length && !close.test(lines[i])) body.push(lines[i++]);
       if (i < lines.length) i++;
-      const lang = fence[2] ? ` class="md-lang-${esc(fence[2].toLowerCase())}"` : '';
+      // First word only, and only if it is the shape a class name can be: ```` ```js ````
+      // and ```` ```c# ```` name a language, ```` ```hello world ```` does not. `esc`
+      // would already keep the attribute from breaking out, but a class built from
+      // arbitrary text silently becomes several classes at the first space.
+      const word = info.split(/\s+/)[0] ?? '';
+      const lang = /^[\w+#.-]+$/.test(word) ? ` class="md-lang-${esc(word.toLowerCase())}"` : '';
       out.push(`<pre class="md-pre"><code${lang}>${esc(body.join('\n'))}</code></pre>`);
       continue;
     }
@@ -300,6 +353,13 @@ function render(src, depth) {
     // backslash or two spaces makes a hard break, like every other markdown.
     const para = [];
     while (i < lines.length && !startsBlock(lines[i])) para.push(lines[i++]);
+    // This is the only branch that can decline to consume the line it was handed, and so
+    // the only place the loop can fail to move. It happens when `startsBlock` says a line
+    // opens a block and no branch above it agrees, which is a drift between two lists
+    // that have to be kept in step by hand. Taking the line as text is the right answer
+    // for a line nothing else wants, and it means the next such drift renders a note
+    // oddly instead of hanging the window on it.
+    if (!para.length) para.push(lines[i++]);
     out.push(`<p>${inline(para.join('\n')).replace(/(\\|\s\s)\n/g, '<br />').replace(/\n/g, ' ')}</p>`);
   }
 

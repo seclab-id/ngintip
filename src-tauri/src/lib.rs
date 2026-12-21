@@ -3,109 +3,54 @@
 // passes about thirty tools. Compile-time only, no runtime effect.
 #![recursion_limit = "256"]
 
-mod body;
-mod brand;
-mod browser;
-mod burp;
-mod ca;
 mod commands;
-mod config;
-mod crash;
-mod extensions;
-mod usage;
-#[cfg(test)]
-mod e2e;
-mod har;
-mod intercept;
-mod mcp;
-mod organizer;
-mod scope;
-mod proxy;
-mod raw;
-mod render;
-mod rules;
-mod store;
-// Echo server used only by tests (the user-facing Test server feature was removed).
-#[cfg(test)]
-mod testserver;
-mod upstream;
-mod vault;
-mod ws;
-mod wsrepeater;
 
 use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager};
 
+use ngintip_core::{brand, browser, config, crash, proxy, session, upstream, usage, ExtensionPolicy, Session};
+
 pub struct AppState {
+    /// The open project: working copy, document path, launched browsers. Shared with
+    /// the CLI, which is why the project swap is not reimplemented here.
+    pub session: Arc<Session>,
+    /// The same `Arc` as [`Session::ctx`], not a second context: two names for one
+    /// object, kept as a field because the command layer reaches for it on nearly every
+    /// call and `state.session.ctx` on each of them reads worse than it informs.
     pub ctx: Arc<proxy::Ctx>,
     /// Running listeners (several can be up at once), each independently stoppable.
     pub server: Mutex<Vec<commands::Running>>,
     /// App-wide settings and the file they're saved to.
     pub config: Mutex<config::Config>,
     pub config_path: std::path::PathBuf,
-    /// The `.ngintip` document the project is saved to/from (None until saved).
-    pub document: Mutex<Option<std::path::PathBuf>>,
-    /// What this process believes is on disk at the document path: its path, length and
-    /// modified time as of the last time we wrote or loaded it. A save compares the file
-    /// against this before replacing it, so a document another instance (or a sync
-    /// client, or the user in Finder) changed underneath is never silently overwritten.
-    pub doc_stamp: Mutex<Option<(std::path::PathBuf, u64, std::time::SystemTime)>>,
     /// Running MCP server (lets an LLM drive Ngintip), if enabled.
     pub mcp: Mutex<Option<commands::McpRunning>>,
     /// Process/system resource stats for the Usage panel.
     pub usage: Mutex<usage::Usage>,
-    /// Browsers this app launched (wired to the proxy), so they can be closed when
-    /// the app quits instead of being left running.
-    pub browsers: Mutex<Vec<std::process::Child>>,
     /// In-flight Repeater sends, by tab id, so a slow send can be cancelled. Sending
     /// on the channel (or dropping it) cancels the awaiting send in `send_raw`.
     pub sends: Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
-    /// Set while a project swap is in progress, so a second one cannot start on top of it.
-    ///
-    /// This used to be guaranteed for free: `open_project` and `blank_project` were both
-    /// synchronous commands, so Tauri ran them on the IPC thread and they could not
-    /// overlap. Making the open non-blocking (which is what lets the window keep
-    /// painting) removed that guarantee, and the swap sequence is not safe against
-    /// itself: `switch_working` reads the working pointer, switches the store, rewrites
-    /// the pointer and then deletes the file the pointer named, and `owner_is_live`
-    /// reports our OWN pid as not-live, so our own working file is always ours to delete.
-    /// Two overlapping swaps can therefore end with the store holding one project's data
-    /// while `document` names another project's file, and the next Save writes the first
-    /// project's flows over the second project's document. `doc_stamp` cannot catch it,
-    /// because the stamp was taken for the file that is about to be overwritten.
-    ///
-    /// Not covered by `Store::generation`, which serialises capture writes and deletes
-    /// against *a* swap; this serialises *two swaps* against each other.
-    pub swapping: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
     /// Kill every browser this app launched (called on window close / app exit).
-    /// Terminates the tracked children AND anything using our throwaway profile, so
-    /// orphans (from a crash or an older build) are cleaned up too.
+    /// The browsers belong to the open project, so the session owns them.
     pub fn kill_browsers(&self) {
-        let tracked = if let Ok(mut list) = self.browsers.lock() {
-            let n = list.len();
-            for mut child in list.drain(..) {
-                crate::browser::terminate(&mut child);
-            }
-            n
-        } else {
-            0
-        };
-        // Reliable sweep by profile marker (covers untracked/orphaned instances).
-        crate::browser::kill_profile_browsers();
-        if tracked > 0 {
-            eprintln!("[browser] closed {tracked} launched browser(s) on app close");
-        }
+        self.session.kill_browsers();
     }
 }
 
 /// Proxy events go straight to the webview.
-impl proxy::Events for tauri::AppHandle {
+///
+/// A newtype because the trait belongs to the engine and `AppHandle` belongs to Tauri:
+/// implementing one for the other across two foreign crates is what the orphan rule
+/// forbids. The CLI has its own implementation of the same trait.
+struct WindowEvents(tauri::AppHandle);
+
+impl proxy::Events for WindowEvents {
     fn emit_json(&self, event: &str, payload: serde_json::Value) {
-        let _ = self.emit(event, payload);
+        let _ = self.0.emit(event, payload);
     }
 }
 
@@ -165,28 +110,20 @@ fn build_menu(app: &tauri::App) -> tauri::Result<()> {
 }
 
 /// Read the saved worker-thread override from config.json BEFORE the async runtime is
-/// built (Tauri only exposes the data dir later, inside setup). Mirrors Tauri's
-/// app_data_dir for this bundle per platform. Returns None (= auto, one worker per CPU
-/// core) when unset, zero, or unreadable. The identifier must match tauri.conf.json.
+/// built (Tauri only exposes the data dir later, inside setup), which is why this asks
+/// the engine for the directory instead of Tauri. Returns None (= auto, one worker per
+/// CPU core) when unset, zero, or unreadable.
 fn configured_worker_threads() -> Option<usize> {
-    let base = if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Application Support"))
-    } else if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
-    };
-    let path = base?.join("dev.intip.proxy").join("config.json");
+    let path = session::default_data_dir()?.join("config.json");
     let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let n = json.get("threads").and_then(|v| v.as_u64()).unwrap_or(0);
     (n > 0).then_some(n as usize)
 }
 
 pub fn run() {
-    // One process-wide crypto provider for every rustls config.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // One process-wide crypto provider for every rustls config, from the engine so both
+    // front ends install the same one.
+    ngintip_core::install_crypto_provider();
 
     // Worker-thread count for the proxy/MCP runtime. Default (unset / 0) = Tauri's default
     // of one worker per CPU core; a value saved in config.json overrides it (read here
@@ -215,7 +152,7 @@ pub fn run() {
         .setup(|app| {
             // Clean up browsers orphaned by PAST instances that are no longer running,
             // without touching browsers of other live Ngintip instances (multi-instance).
-            crate::browser::cleanup_orphan_browsers();
+            browser::cleanup_orphan_browsers();
 
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
@@ -223,12 +160,10 @@ pub fn run() {
             // Write a crash dump for any panic on any thread.
             crash::install(&data_dir);
 
-            let ca = Arc::new(ca::CertAuthority::load_or_create(&data_dir)?);
-            let (store, document) = commands::open_startup(&data_dir)?;
-            let ctx = Arc::new(proxy::Ctx::new(Box::new(app.handle().clone()), ca, store)?);
-            ctx.scope.set(ctx.store.get_list(commands::SCOPE_KEY)?);
-            commands::load_rules(&ctx);
-            commands::index_in_background(&ctx);
+            // CA, working copy, proxy context, scope and rules: all of it is the engine's
+            // job, and the window's job is to hand it somewhere to send events.
+            let session = Session::open(&data_dir, Box::new(WindowEvents(app.handle().clone())), session::Startup::Resume)?;
+            let ctx = session.ctx.clone();
 
             let config_path = data_dir.join("config.json");
             let mut config = config::load(&config_path);
@@ -240,29 +175,26 @@ pub fn run() {
             }
             ctx.set_host_overrides(&config.host_overrides);
 
-            // Extensions are fully per-project now: the script list, master on/off,
+            // Extensions are fully per-project: the script list, master on/off,
             // interpreter, custom venv and debug console all live in the project. Migrate
             // any old global config (extensions, interpreter, venv) into the open project
-            // once, then point the manager at the project folder + its saved
-            // interpreter/venv and load that project's extension set + saved console.
-            {
-                commands::migrate_config_extensions(&ctx, &config_path, &mut config);
-                commands::apply_project_python_venv(&ctx, &data_dir, document.as_deref());
-                commands::load_extensions_into(&ctx);
-            }
+            // once, then load that project's set.
+            //
+            // `Hold` is not a default picked for safety theatre: an extension is Python
+            // the project file carried in, so nothing starts until the consent prompt in
+            // the window is answered. The CLI holds too, and has to be told otherwise.
+            session::migrate_config_extensions(&ctx, &config_path, &mut config);
+            session.adopt_extensions(ExtensionPolicy::Hold);
 
             app.manage(AppState {
+                session,
                 ctx,
                 server: Mutex::new(Vec::new()),
                 config: Mutex::new(config),
                 config_path,
-                doc_stamp: Mutex::new(document.as_deref().and_then(commands::doc_stamp)),
-                document: Mutex::new(document),
                 mcp: Mutex::new(None),
                 usage: Mutex::new(usage::Usage::new()),
-                browsers: Mutex::new(Vec::new()),
                 sends: Mutex::new(std::collections::HashMap::new()),
-                swapping: std::sync::atomic::AtomicBool::new(false),
             });
 
             // The MCP server is NOT started here: it is opt-in per project, so the UI
@@ -297,6 +229,7 @@ pub fn run() {
             commands::flow_hex,
             commands::ws_messages,
             commands::flow_body,
+            commands::flow_message,
             commands::clear_flows,
             commands::set_flow_meta,
             commands::set_flow_colors,
@@ -408,4 +341,23 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    /// The app and the engine must be the same version.
+    ///
+    /// `src-tauri` keeps a literal version because Tauri reads it to name the bundles,
+    /// while the engine inherits the workspace's. Nothing in cargo makes them agree, and
+    /// the engine is what stamps HAR exports, Burp XML, the browser user agent and crash
+    /// reports, so an app at 0.6.0 over an engine at 0.5.0 would export files claiming a
+    /// version that was never released.
+    #[test]
+    fn the_app_and_the_engine_are_the_same_version() {
+        assert_eq!(
+            env!("CARGO_PKG_VERSION"),
+            ngintip_core::VERSION,
+            "src-tauri/Cargo.toml and [workspace.package] in the root Cargo.toml disagree",
+        );
+    }
 }

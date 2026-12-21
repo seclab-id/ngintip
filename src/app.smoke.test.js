@@ -134,6 +134,14 @@ function orgApply(a) {
   org.rev += 1;
   return { state: structuredClone(org), collectionId, itemId };
 }
+// The uncapped message a Send/Copy action works from. A real head, because a replayed
+// request has to parse and a cURL export reads its method from it, then a body with a
+// marker long enough to tell apart from the capped view the pane holds.
+const fullMessage = (id, side) =>
+  side === 'request'
+    ? `POST /v1/upload HTTP/2\nHost: api.example.com\nContent-Type: application/octet-stream\n\nFULL request body for ${id} ${'x'.repeat(50)}`
+    : `HTTP/2 200 OK\nContent-Type: application/json\n\nFULL response body for ${id} ${'x'.repeat(50)}`;
+
 const backend = {
   send_raw: ({ target, raw, tab }) => {
     const line = raw.split('\n')[0];
@@ -224,7 +232,10 @@ const backend = {
           }
         : {},
   }),
-  flow_body: ({ id, side }) => `FULL ${side} body for ${id} ` + 'x'.repeat(50),
+  // The real split: flow_body is the viewer's Show all, so it carries the truncation
+  // note; flow_message is the same bytes without it, for replay / export / saving.
+  flow_body: ({ id, side }) => `${fullMessage(id, side)}\n\n[truncated: showing the first 262144 bytes; use Show all for the rest]`,
+  flow_message: ({ id, side }) => fullMessage(id, side),
   flow_image: () => null,
   flow_hex: () => '00000000  61 62 63  |abc|',
   ws_repeater_open: ({ url }) => {
@@ -305,6 +316,28 @@ const { store, FLUSH_MS } = await import('./lib/store.svelte.js');
 async function invokeCallsForImpl(name) {
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke.mock.calls.filter((c) => c[0] === name);
+}
+
+/** Snapshot the Repeater / Intruder / Comparer workspace and return a restore for it.
+ *  This suite shares one store and runs its tests in order, so a test that seeds a tab
+ *  has to put the workspace back or it shifts the tab counts a later test asserts on. */
+function keepWorkspace() {
+  const snap = {
+    rep: store.repeater.tabs.map((t) => ({ ...t })),
+    repActive: store.repeater.activeId,
+    intr: store.intruder.tabs.map((t) => ({ ...t })),
+    intrActive: store.intruder.activeId,
+    cmp: store.comparer.items.slice(),
+    view: store.view,
+  };
+  return () => {
+    store.repeater.tabs = snap.rep;
+    store.repeater.activeId = snap.repActive;
+    store.intruder.tabs = snap.intr;
+    store.intruder.activeId = snap.intrActive;
+    store.comparer.items = snap.cmp;
+    store.view = snap.view;
+  };
 }
 
 async function settle() {
@@ -684,6 +717,90 @@ describe('UI smoke test', () => {
     await settle();
     expect(req.querySelector('.find-count').textContent).toMatch(/\/\s*[1-9]/);
     expect(req.querySelector('mark.mk')).toBeTruthy();
+  });
+
+  // Reported against 0.5.0: upload 1.3 MB, Send to Repeater from History, and the tab
+  // holds a fraction of the request. The pane's 256 KB view was what got replayed, so the
+  // send went out short with the viewer's note as the body's last bytes - and succeeded,
+  // because Repeater recomputes Content-Length to match whatever it is handed.
+  //
+  // "Show all" is not part of this. It loads the full body into the pane and nowhere
+  // else, so the truncation happened whether or not it was ever clicked. These tests
+  // never click it, which is itself the point.
+  it('a capped request is replayed in full, not as the view of it', async () => {
+    const restore = keepWorkspace();
+    try {
+      await store.sendFlowToRepeater(1); // flow 1 is the one the backend marks as capped
+      await settle();
+      const t = store.repeater.tabs.find((x) => x.id === store.repeater.activeId);
+      expect(t.raw).toContain('FULL request body');
+      expect(t.raw).not.toContain('[truncated');
+    } finally {
+      restore();
+    }
+  });
+
+  it('a request the view did not cut is replayed without a second fetch', async () => {
+    const calls = [];
+    const orig = backend.flow_message;
+    const restore = keepWorkspace();
+    backend.flow_message = (a) => (calls.push(a.side), orig(a));
+    try {
+      await store.sendFlowToRepeater(2); // requestTruncatedView is false for flow 2
+      await settle();
+      expect(calls, 'a message the pane holds whole is not fetched again').toEqual([]);
+      const t = store.repeater.tabs.find((x) => x.id === store.repeater.activeId);
+      expect(t.raw).toContain('GET /v1/users?id=1');
+    } finally {
+      backend.flow_message = orig;
+      restore();
+    }
+  });
+
+  it('Send to Intruder, Copy as cURL and Send to Comparer all use the full message', async () => {
+    const restore = keepWorkspace();
+    const write = navigator.clipboard.writeText;
+    let copied = '';
+    try {
+      await store.sendFlowToIntruder(1);
+      await settle();
+      const t = store.intruder.tabs.find((x) => x.id === store.intruder.activeId);
+      expect(t.raw).toContain('FULL request body');
+      expect(t.raw).not.toContain('[truncated');
+
+      navigator.clipboard.writeText = async (txt) => void (copied = txt);
+      await store.copyCurl(1);
+      await settle();
+      expect(copied).toContain('FULL request body');
+      expect(copied).not.toContain('[truncated');
+
+      await store.sendFlowToComparer(1, 'request');
+      await settle();
+      const added = store.comparer.items.at(-1);
+      expect(added.text).toContain('FULL request body');
+      expect(added.text).not.toContain('[truncated');
+    } finally {
+      navigator.clipboard.writeText = write;
+      restore();
+    }
+  });
+
+  // A body past the capture limit is the one case no fetch can complete, so the replay
+  // really is partial. Fixing the view cap without saying this would have swapped a
+  // visibly wrong payload for a silently wrong one.
+  it('says so when the bytes themselves were never captured whole', async () => {
+    const orig = backend.get_flow;
+    const restore = keepWorkspace();
+    backend.get_flow = (a) => ({ ...orig(a), requestTruncatedView: true, requestStoredPartial: true });
+    try {
+      await store.sendFlowToRepeater(2);
+      await settle();
+      expect(store.notice?.text).toContain('capture limit');
+      expect(store.notice?.error).toBe(true);
+    } finally {
+      backend.get_flow = orig;
+      restore();
+    }
   });
 
   it('opening a passive finding highlights its match in the right pane', async () => {
@@ -4297,6 +4414,31 @@ describe('UI smoke test', () => {
     await answer(true);
   });
 
+  it('organizer: a saved record shows that it is partial, and replays without saying so', async () => {
+    // Unlike every Send/Copy action, an Organizer save keeps the CAPPED view on purpose:
+    // the organizer is one blob rewritten on every edit, so embedding megabyte bodies
+    // would make each later write worse, and the flow id is the authoritative pointer.
+    // The truncation note is therefore real evidence here - it is how the pane tells a
+    // reader this body is only part of one - and it still must not reach a target.
+    const restore = keepWorkspace();
+    const item = {
+      name: 'api.example.com/upload',
+      target: 'https://api.example.com',
+      request: 'POST /upload HTTP/2\nHost: api.example.com\n\nzzz\n\n[truncated: showing the first 262144 bytes; use Show all for the rest]',
+    };
+    try {
+      store.sendSavedToRepeater(item);
+      await settle();
+      const t = store.repeater.tabs.find((x) => x.id === store.repeater.activeId);
+      expect(t.raw).toContain('zzz');
+      expect(t.raw, 'the note is dropped at the replay boundary, not at the point it was saved').not.toContain('[truncated');
+      // The record itself is untouched, so the pane still says the body goes on.
+      expect(item.request).toContain('[truncated');
+    } finally {
+      restore();
+    }
+  });
+
   it('organizer: comes back to the tab you left it on', async () => {
     const activeTab = () => $('.organizer .tab.active')?.textContent.trim().split(/\s/)[0];
 
@@ -4430,6 +4572,105 @@ describe('UI smoke test', () => {
     expect(labels().some((l) => l.startsWith('Copy response body'))).toBe(true);
     await ctx(panes[0]);
     expect(labels().some((l) => l.startsWith('Copy as cURL'))).toBe(true);
+    t.results = [];
+    t.selected = null;
+  });
+
+  it('intruder: Capture image on a result opens the editor for THAT result', async () => {
+    // The same action History and Repeater offer, which Intruder did not have: a result
+    // was the one place a finding could be found and not turned into evidence.
+    store.view = 'intruder';
+    await settle();
+    const t = store.intruder.tabs.find((x) => x.id === store.intruder.activeId);
+    t.results = [{
+      n: 7, status: 500, length: 3, timeMs: 9, payloads: ["admin'--"], bodyLoaded: true,
+      requestRaw: "GET /login?u=admin'-- HTTP/1.1\nHost: example.com\n\n",
+      responseRaw: 'HTTP/1.1 500 Internal Server Error\n\nsql',
+    }];
+    t.selected = 7;
+    await settle();
+
+    const panes = $$('.intruder .resp [style*="contents"]');
+    panes[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 30 }));
+    await settle();
+    await click($$('.menu .item').find((b) => b.textContent.trim() === 'Capture image'));
+
+    expect($('.overlay'), 'the snapshot editor opened').toBeTruthy();
+    // It carries this result and not the template or a neighbour: the heading is the one
+    // thing that tells two results of the same attack apart, so it carries the payload.
+    expect($('.title-inp').value).toContain('#7');
+    expect($('.title-inp').value).toContain("admin'--");
+    await click([...document.querySelectorAll('.overlay button')].find((b) => b.textContent.trim() === 'Close'));
+    expect($('.overlay')).toBeNull();
+    t.results = [];
+    t.selected = null;
+  });
+
+  it('intruder: capturing a stored row waits for the bodies the list left out', async () => {
+    // A row read back from a project carries EMPTY STRINGS where the bodies go, and
+    // opening its menu starts the same lazy read the detail panes use. Capture has to
+    // wait for THAT read: picking it while the fetch is still in flight would otherwise
+    // find an empty row and report a result it has, as one it does not.
+    //
+    // A gate holds the fetch open, so the race is the test rather than a matter of
+    // timing. Asserting that `intruder_result` was called proves nothing here: selecting
+    // the row calls it either way.
+    store.view = 'intruder';
+    await settle();
+    const t = store.intruder.tabs.find((x) => x.id === store.intruder.activeId);
+    const original = backend.intruder_result;
+    let release;
+    const gate = new Promise((r) => (release = r));
+    backend.intruder_result = async () => {
+      await gate;
+      return {
+        requestRaw: 'GET /a?q=1 HTTP/1.1\nHost: example.com\n\n',
+        responseRaw: 'HTTP/1.1 200 OK\n\nok',
+        requestFinal: '',
+        responseOriginal: '',
+      };
+    };
+    try {
+      t.results = [{ n: 2, status: 200, length: 2, timeMs: 4, payloads: ['1'], requestRaw: '', responseRaw: '' }];
+      t.selected = null;
+      await settle();
+
+      $$('.intruder .results .rows .row')[0]
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+      await settle();
+      // Picked while the bodies are still on their way.
+      await click($$('.menu .item').find((b) => b.textContent.trim() === 'Capture image'));
+      expect($('.overlay'), 'the editor opened before the bodies arrived').toBeNull();
+
+      release();
+      await settle();
+      expect($('.overlay'), 'the editor opened once they had').toBeTruthy();
+      expect(t.results[0].requestRaw).toContain('/a?q=1');
+      await click([...document.querySelectorAll('.overlay button')].find((b) => b.textContent.trim() === 'Close'));
+    } finally {
+      backend.intruder_result = original;
+      t.results = [];
+      t.selected = null;
+    }
+  });
+
+  it('intruder: a result whose bodies were never kept says so instead of opening a blank card', async () => {
+    // A run too large to keep bodies for has nothing to capture, and the backend answers
+    // with nothing. Saying that is the behaviour; an editor over an empty card is not.
+    store.view = 'intruder';
+    await settle();
+    const t = store.intruder.tabs.find((x) => x.id === store.intruder.activeId);
+    t.results = [{ n: 3, status: 404, length: 0, timeMs: 1, payloads: ['x'], requestRaw: '', responseRaw: '' }];
+    t.selected = null;
+    await settle();
+
+    $$('.intruder .results .rows .row')[0]
+      .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+    await settle();
+    await click($$('.menu .item').find((b) => b.textContent.trim() === 'Capture image'));
+
+    expect($('.overlay'), 'no editor over an empty card').toBeNull();
+    expect(store.notice?.text).toContain('nothing to capture');
     t.results = [];
     t.selected = null;
   });

@@ -433,7 +433,13 @@ pub fn decode_body_capped(headers: &[(String, String)], body: &[u8], cap: usize)
     // produced nothing, mirroring decode_body's best-effort behaviour.
     let out = match decoded {
         Some(d) if !d.is_empty() || body.is_empty() => d,
-        _ => body[..body.len().min(cap + 1)].to_vec(),
+        // `saturating_add`, not `+`: `cap` is `offset + max` from a caller paging a body,
+        // and `history_get` would hand an MCP client's `offset` straight through. At
+        // `usize::MAX` the add overflowed and took the whole process down with it in a
+        // debug build, and wrapped to 0 in a release one, which silently turned "the rest
+        // of this body" into "nothing". The caller's bound is checked too, but this is
+        // the line that cannot be reached with a bad `cap` no matter who calls it.
+        _ => body[..body.len().min(cap.saturating_add(1))].to_vec(),
     };
     let more = out.len() > cap;
     (out, more)
@@ -877,6 +883,50 @@ mod tests {
         assert!(!body_is_binary(&none, b"eyJ1c2VyIjoiYWRtaW4ifQ=="), "base64 text is not binary");
     }
 
+    /// A 1.3 MB upload replayed from History used to arrive at the target as 256 KB of
+    /// payload ending in the sentence "[truncated: showing the first 262144 bytes; use
+    /// Show all for the rest]", because Send to Repeater seeded the tab from the same
+    /// text the pane shows. Nothing reported it: Repeater recomputes Content-Length, so
+    /// the short body was correctly sized and the target answered 200.
+    ///
+    /// Two separate claims, both load bearing. The viewer's renderer keeps its note,
+    /// because that is how a pane says the body goes on. The processing renderer carries
+    /// no note at any size, because its output is about to become bytes on a wire.
+    #[test]
+    fn the_renderer_a_replay_uses_never_puts_a_note_in_the_body() {
+        use crate::store::Flow;
+        use bytes::Bytes;
+        use http::{HeaderMap, Method, Uri, Version};
+
+        let uri: Uri = "https://example.com/upload".parse().unwrap();
+        let n = 1_300_000;
+        let mut flow = Flow::request(1, &Method::POST, &uri, Version::HTTP_11, &HeaderMap::new(), Bytes::from(vec![b'z'; n]));
+
+        // What the pane shows: cut, and saying so.
+        let view = request_text(&flow);
+        assert!(view.len() < n, "the view is capped: {} bytes", view.len());
+        assert!(view.trim_end().ends_with(']'), "the view ends in its truncation note");
+        assert!(view.contains("[truncated"), "the view says the body goes on");
+
+        // What a replay sends: whole, and silent about itself.
+        let replay = request_text_for_processing(&flow);
+        assert!(!replay.contains("[truncated"), "a note would travel as the body's last bytes");
+        assert!(!replay.contains("only the first"), "nor the capture-limit wording");
+        let body = replay.split_once("\n\n").expect("head and body").1;
+        assert_eq!(body.len(), n, "the replay carries every byte of the upload");
+
+        // Capture itself stopping short does not change that. The view gains a SECOND
+        // note (the renderer's, then the flow's), and the replay still has none: there
+        // is nothing useful to say inside a payload, and `request_stored_partial` is how
+        // the UI says it where a person can read it.
+        flow.req_truncated = true;
+        let cut_view = request_text(&flow);
+        assert_eq!(cut_view.matches('[').count(), 2, "both notes are shown: ...{}", &cut_view[cut_view.len() - 160..]);
+        let cut_replay = request_text_for_processing(&flow);
+        assert!(!cut_replay.contains('['), "still nothing added to the bytes");
+        assert_eq!(cut_replay, replay, "the flag changes the view, never the payload");
+    }
+
     #[test]
     fn large_body_is_capped_with_a_note() {
         let none: Vec<(String, String)> = vec![];
@@ -886,6 +936,42 @@ mod tests {
         assert!(view.contains("[truncated"), "raw view notes truncation: ...{}", &view[view.len() - 80..]);
         // Show all returns the full bytes as-is (no hex).
         assert!(!body_text_impl(&none, &body, true).contains("00000000  "), "Show all is raw, not hex");
+    }
+
+    /// `cap` is `offset + maxBytes` from whoever is paging a body, and one caller handed
+    /// an MCP client's `offset` through unbounded. At `usize::MAX` the `cap + 1` in here
+    /// overflowed and the panic took the whole process with it, which for the MCP server
+    /// means every other request on that connection too. The caller bounds its argument
+    /// now as well, and that bound alone would hide this: the two are tested apart on
+    /// purpose, because a decoder that cannot be asked for an impossible size is the part
+    /// that holds no matter who calls it.
+    #[test]
+    fn an_impossible_cap_is_a_ceiling_rather_than_an_overflow() {
+        let plain: Vec<(String, String)> = Vec::new();
+        for cap in [usize::MAX, usize::MAX - 1, usize::MAX / 2, VIEW_LIMIT] {
+            let (out, more) = decode_body_capped(&plain, b"a short body", cap);
+            assert_eq!(out, b"a short body", "cap {cap} changed what came back");
+            assert!(!more, "cap {cap} claimed there was more than a 12 byte body");
+        }
+        // Empty and single-byte bodies go down the same arm, where the arithmetic is.
+        assert_eq!(decode_body_capped(&plain, b"", usize::MAX).0, b"");
+        assert_eq!(decode_body_capped(&plain, b"x", usize::MAX).0, b"x");
+
+        // And the encoded arm, which reads through a decoder instead of slicing.
+        let gz = {
+            use flate2::{write::GzEncoder, Compression};
+            use std::io::Write;
+            let mut e = GzEncoder::new(Vec::new(), Compression::default());
+            e.write_all(b"gzipped body").unwrap();
+            e.finish().unwrap()
+        };
+        let headers = vec![("Content-Encoding".to_string(), "gzip".to_string())];
+        assert_eq!(decode_body_capped(&headers, &gz, usize::MAX).0, b"gzipped body");
+
+        // The cap still caps, so this is a ceiling and not a removal of one.
+        let (short, more) = decode_body_capped(&plain, b"a short body", 4);
+        assert_eq!(short, b"a sho", "cap+1 bytes, so the caller can tell there is more");
+        assert!(more);
     }
 
     #[test]

@@ -1,0 +1,55 @@
+[package]
+name = "ngintip-core"
+version.workspace = true
+description = "Intercepting HTTP(S) proxy engine: capture, project store, CA, extensions, MCP"
+edition = "2021"
+
+# macOS only, and only for one call: handing the browser we just launched the
+# foreground (see browser::activate_when_ready). Narrowed to the one class so it adds
+# nothing to compile.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSRunningApplication"] }
+
+# Windows only, and also only for one call: ShellExecuteW, to open a URL in the
+# default browser without a command interpreter anywhere in the path. See
+# opener::hand_to_system_opener and GHSA-8gjv-9rx3-7232.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+tower-service.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+
+rustls.workspace = true
+tokio-rustls.workspace = true
+hyper-rustls.workspace = true
+rcgen.workspace = true
+time.workspace = true
+rusqlite.workspace = true
+base64.workspace = true
+if-addrs.workspace = true
+brotli-decompressor.workspace = true
+ruzstd.workspace = true
+regex.workspace = true
+sysinfo.workspace = true
+
+# Kill a launched browser's whole process group on exit (Unix), so helper processes go
+# down with it and nothing lingers after the caller closes.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

@@ -65,6 +65,7 @@ export const NAV = [
       ['automation.html', 'Rules and Passive Scan'],
       ['extensions.html', 'Extensions'],
       ['mcp.html', 'MCP server'],
+      ['cli.html', 'Command line'],
     ],
   },
   {

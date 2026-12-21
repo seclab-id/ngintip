@@ -33,7 +33,11 @@ export const wsRepeaterOpen = (url) => invoke('ws_repeater_open', { url });
 export const wsRepeaterSend = (connId, kind, text = null, base64 = null) => invoke('ws_repeater_send', { connId, kind, text, base64 });
 export const wsRepeaterClose = (connId, code = 1000, reason = '') => invoke('ws_repeater_close', { connId, code, reason });
 export const wsRepeaterOpenList = () => invoke('ws_repeater_open_list');
+// The message as the viewer shows it with "Show all" (truncation notes included).
 export const flowBody = (id, side) => invoke('flow_body', { id, side });
+// The message as bytes to act on: uncapped and with no truncation notes, for replay,
+// export and saved records. See the two commands' doc comments for why both exist.
+export const flowMessage = (id, side) => invoke('flow_message', { id, side });
 export const clearFlows = () => invoke('clear_flows');
 export const caInfo = () => invoke('ca_info');
 export const regenerateCa = () => invoke('regenerate_ca');

@@ -1,0 +1,45 @@
+[package]
+name = "ngintip-cli"
+version.workspace = true
+description = "Intercepting HTTP(S) proxy, MCP server and project tool for the terminal"
+edition = "2021"
+
+# The binary is `ngintip`, lowercase: the app's own executable lives inside its bundle
+# and is never on PATH, so the two never collide.
+[[bin]]
+name = "ngintip"
+path = "src/main.rs"
+
+[dependencies]
+# The engine, from the folder next door. Not a published crate and not a copy: edit
+# ngintip-core and the next build of this binary has the change.
+#
+# Note what is NOT here. No tauri, no webview, no GTK. That is not tidiness: the app's
+# binary links webkit2gtk and will not start on a machine without a desktop, so a
+# `--headless` flag on that binary could never have been the answer.
+ngintip-core.workspace = true
+
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+time.workspace = true
+
+# Argument parsing, with the colour/suggestion machinery left out: on a tool whose point
+# is to be small, `--help` and good errors are worth the dependency and the rest is not.
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive"] }
+
+[dev-dependencies]
+# An integration test is its own crate and sees only dev-dependencies, so the engine is
+# listed twice. The tests use it to build fixtures a project cannot otherwise be given
+# from outside: there is no MCP tool and no flag that adds an extension script, so
+# without this the consent test would only ever run against a project with nothing to
+# consent to, and would pass whatever the policy did.
+ngintip-core.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+# The tests drive the built binary, so they need to ask it to stop the way Ctrl-C does.
+# `Child::kill` sends SIGKILL, which skips the save-on-exit path that is the thing worth
+# testing.
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
