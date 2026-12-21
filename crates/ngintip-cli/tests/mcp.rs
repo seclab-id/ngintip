@@ -176,6 +176,15 @@ fn http_refuses_the_request_a_browser_page_would_make() {
 /// project with 25 flows in it exited with "25 flow(s) captured, not saved": the one
 /// sentence most likely to make an operator think the tool had just thrown their
 /// engagement away, about flows sitting safely in the file they named.
+///
+/// Unix only, and the gate is about the HARNESS rather than the behaviour. The fixture
+/// has to be a project with flows that were really captured and really saved, which means
+/// stopping the proxy the way Ctrl-C does; `interrupt` can only do that on unix (see its
+/// comment). The product side is fine on Windows: `tokio::signal::ctrl_c()` handles the
+/// console control event, so a person pressing Ctrl-C there gets the same save. What
+/// Windows loses is this check, not the fix, and the Origin and stdio tests above still
+/// run there. Caught by the `engine + cli (windows-latest)` job on its first ever run.
+#[cfg(unix)]
 #[test]
 fn a_read_only_session_does_not_claim_it_captured_anything() {
     let dir = Dir::new("mcp-readonly");

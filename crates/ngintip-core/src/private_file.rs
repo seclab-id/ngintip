@@ -56,6 +56,8 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    // Only the mode tests need a path, and those are unix by nature.
+    #[cfg(unix)]
     fn tmp(name: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("{}-privfile-{}-{name}", crate::brand::ID, std::process::id()));
         let _ = fs::remove_file(&p);
